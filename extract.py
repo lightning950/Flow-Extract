@@ -1,0 +1,342 @@
+"""
+Day 2: LLM extraction.
+
+Takes the normalized IngestedFile objects from ingest.py (text_pdf → text,
+scanned_pdf/image → base64 images) and sends each to Gemini with a
+structured extraction prompt. The model's JSON response is validated
+against a Pydantic schema — if it doesn't match, we know immediately
+instead of silently trusting garbage output.
+"""
+
+from __future__ import annotations
+import base64
+import json
+import os
+import time
+from pathlib import Path
+from typing import Optional
+from google import genai
+from google.genai import types
+from dotenv import load_dotenv
+from pydantic import BaseModel, ValidationError, model_validator
+from ingest import IngestedFile, ingest_all_samples
+from validate import ValidationIssue, validate_invoice
+load_dotenv()  # reads .env and sets os.environ from it
+
+client = genai.Client(api_key=os.environ["GOOGLE_API_KEY"])
+# Tried in order. If one is overloaded or retired, we move to the next.
+MODEL_CHAIN = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash",
+]
+
+ATTEMPTS_PER_MODEL = 2
+RETRY_DELAY_SECONDS = 10
+REQUEST_TIMEOUT_MS = 60000
+
+# HTTP status codes worth retrying: rate limit + temporary server-side failures.
+TRANSIENT_CODES = {429, 500, 502, 503, 504}
+
+OUTPUT_DIR = Path(__file__).parent / "output"
+class LineItem(BaseModel):
+    description: str
+    quantity: Optional[float] = None
+    unit_price: Optional[float] = None
+    total: Optional[float] = None
+    grouped_with: Optional[str]=None #used when food items are grouped and billed(combo meal)
+
+class AdditionalCharge(BaseModel):
+    label: str
+    amount:float 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_label_key(cls, data):
+        if isinstance(data, dict) and "label" not in data and "description" in data:
+            data={**data, "label": data.pop("description")}
+        return data
+
+class Payment(BaseModel):
+    method: Optional[str]= None #cash card upi etc
+    status: Optional[str]= None #paid or not
+    amount_paid: Optional[float]=None 
+    change_given: Optional[float]= None
+
+class Invoice(BaseModel):
+    vendor_name: Optional[str] = None
+    invoice_date: Optional[str] = None
+    invoice_number: Optional[str] = None
+    currency: Optional[str] = None
+    pricing_structure: Optional[str] = None
+    document_type: Optional[str]= None
+    line_items: list[LineItem] = []
+    subtotal: Optional[float] = None
+    tax: Optional[float] = None
+    additional_charges: list[AdditionalCharge]=[]
+    total: Optional[float] = None
+    payment: Optional[Payment] = None
+    vendor_gstin: Optional[str] = None
+    customer_gstin: Optional[str] = None
+    cgst: Optional[float] = None
+    sgst: Optional[float] = None
+    igst: Optional[float] = None
+
+class FieldConfidence(BaseModel):
+    field: str
+    confidence: str  # "high" | "medium" | "low"
+    reason: Optional[str] = None
+
+class ExtractionResult(BaseModel):
+    invoice: Invoice
+    field_confidences: list[FieldConfidence] = []
+    needs_review: bool = False
+    validation_issues: list[ValidationIssue]=[]
+    model_used: Optional[str] = None
+    human_reviewed: bool=False  
+
+EXTRACTION_PROMPT = """You are extracting structured data from an invoice or receipt.
+
+Return ONLY a valid JSON object — no markdown code fences, no explanation,
+no preamble. The JSON must match this exact shape:
+
+{
+    "invoice": {
+    "vendor_name": string or null,
+    "vendor_gstin": string or null,
+    "customer_gstin": string or null,
+    "invoice_date": string or null,
+    "invoice_number": string or null,
+    "currency": string or null,
+    "pricing_structure": "itemized" | "grouped" | "mixed",
+    "document_type": "invoice" | "receipt" | "credit_note" | "quote" | "other",
+    "line_items": [ ... ],
+    "subtotal": number or null,
+    "cgst": number or null,
+    "sgst": number or null,
+    "igst": number or null,
+    "tax": number or null,
+    "additional_charges": [ ... ],
+    "total": number or null,
+    "payment": {
+      "method": "cash" | "card" | "upi" | "online" | "cheque" | "other" or null,
+      "status": "paid" | "unpaid" | "partial" or null,
+      "amount_paid": number or null,
+      "change_given": number or null
+    }
+  },
+  "field_confidences": [
+    {
+      "field": "vendor_name" | "invoice_date" | "invoice_number" | "line_items" | "subtotal" | "tax" | "total",
+      "confidence": "high" | "medium" | "low",
+      "reason": string or null
+    }
+  ]
+}
+
+If a field genuinely isn't present in the document, use null — do not guess
+or invent a value.
+For "currency", infer it from symbols or text on the document (e.g. "₹" → "INR",
+"RM" → "MYR", "$" with no other context → your best guess based on vendor
+location). Use the ISO code, not the symbol.
+
+For "vendor_gstin" and "customer_gstin": look for 15-character Indian GST numbers (e.g. "GSTIN", "GST Registration No."). If absent or foreign, leave as null.
+
+For "cgst", "sgst", "igst": if separate GST amounts are broken down, extract them as numbers. "tax" should reflect the total tax amount.
+
+For "pricing_structure": use "itemized" if every line item has its own price,
+"grouped" if multiple items share one combined price, "mixed" if some do and
+some don't.
+
+For "grouped_with" on a line item: if this item's price is bundled into
+another item's total rather than priced separately, set this to that other
+item's description, and leave this item's own "total" as null.
+
+For "additional_charges": include EVERY charge that is added to or subtracted
+from subtotal + tax to reach the final total — service charge, delivery fee,
+packaging fee, convenience fee, rounding adjustment, etc. Represent a
+discount or rounding-down adjustment as a NEGATIVE amount. Each entry must
+use the key "label" (not "description") for the charge's name. Do not
+include tax here — tax has its own field. If there are no such charges,
+return an empty list, not null.
+
+For "payment": only fill in fields that are explicitly printed on the
+document (e.g. "Cash Tendered: 50.00", "Change: 31.00", a card/UPI logo
+or "Paid via Card"). If the document shows no payment information at
+all, leave every field in "payment" as null rather than guessing a
+method.
+
+For field_confidences, include ONE entry per top-level field listed above
+(vendor_name, invoice_date, invoice_number, line_items, subtotal, tax, total).
+Rate confidence "low" whenever: text is blurry/unclear in an image, a
+number could plausibly be misread (e.g. a handwritten digit, a smudged
+character), the field was inferred rather than directly read, or you are
+genuinely unsure. Rate "high" only when the value is clearly and
+unambiguously printed. Use "reason" to briefly explain any low or medium
+rating — leave it null for high confidence.
+"""
+
+def _is_transient(e: Exception) -> bool:
+    """Temporary failures worth retrying: overload, rate limit, timeouts."""
+    if getattr(e, "code", None) in TRANSIENT_CODES:
+        return True
+    name = e.__class__.__name__.lower()
+    text = str(e).lower()
+    return (
+        "timeout" in name or "timeout" in text
+        or "unavailable" in text or "high demand" in text
+    )
+
+def _is_model_unavailable(e: Exception) -> bool:
+    """The model itself is gone or closed to us. Retrying it is pointless."""
+    return getattr(e, "code", None) == 404 or "no longer available" in str(e).lower()
+
+def call_gemini(content_parts: list) -> tuple[str, str]:
+    """
+    Try each model in MODEL_CHAIN in order. Returns (response_text, model_used).
+    """
+    last_error = None
+
+    for model_name in MODEL_CHAIN:
+        for attempt in range(1, ATTEMPTS_PER_MODEL + 1):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=content_parts,
+                    config={"http_options": {"timeout": REQUEST_TIMEOUT_MS}},
+                )
+                return response.text, model_name
+
+            except Exception as e:
+                last_error = e
+
+                if _is_model_unavailable(e):
+                    print(f"    {model_name} unavailable, trying next model...")
+                    break
+
+                if _is_transient(e):
+                    if attempt < ATTEMPTS_PER_MODEL:
+                        print(f"    {model_name}: transient error ({e.__class__.__name__}), retrying in {RETRY_DELAY_SECONDS}s...")
+                        time.sleep(RETRY_DELAY_SECONDS)
+                        continue
+                    print(f"    {model_name} still failing, trying next model...")
+                    break
+
+                raise  # permanent error: don't retry, don't fall back
+
+    raise RuntimeError(f"All models in MODEL_CHAIN failed. Last error: {last_error}") from last_error
+
+def clean_json_response(raw_text: str) -> str:
+    """
+    Models sometimes wrap JSON in ```json ... ``` fences even when told
+    not to. Strip that off before parsing, rather than trusting the
+    prompt instruction alone.
+    """
+    text = raw_text.strip()
+    if text.startswith("```"):
+        text = text.split("```")[1]
+        if text.startswith("json"):
+            text = text[4:]
+    return text.strip()
+
+def guess_mime_type(data: bytes) -> str:
+    """PNG files start with a fixed 4-byte signature; anything else we send is JPEG."""
+    if data.startswith(b"\x89PNG"):
+        return "image/png"
+    return "image/jpeg"
+
+def extract_invoice(ingested: IngestedFile) -> ExtractionResult | None:
+    if (ingested.kind == "text_pdf" or ingested.kind == "email") and ingested.text:
+        content_parts = [EXTRACTION_PROMPT, ingested.text]
+    else:
+        content_parts = [EXTRACTION_PROMPT]
+        for img_b64 in ingested.image_b64:
+            img_bytes = base64.b64decode(img_b64)
+            content_parts.append(
+                types.Part.from_bytes(
+                    data=img_bytes,
+                    mime_type=guess_mime_type(img_bytes),
+                )
+            )
+
+    raw_response, model_used = call_gemini(content_parts)
+    cleaned = clean_json_response(raw_response)
+
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError as e:
+        print(f"    Failed to parse JSON: {e}")
+        print(f"    Raw response was: {raw_response[:200]}")
+        return None
+
+    try:
+        result = ExtractionResult(**data)
+    except ValidationError as e:
+        print(f"    Schema validation failed: {e}")
+        return None
+
+    # Computed here, not asked of the model — don't trust an LLM to
+    # correctly self-aggregate within one response. A dumb, deterministic
+    # rule is 100% reliable where an LLM's self-summary isn't.
+    result.model_used = model_used
+    result.validation_issues = validate_invoice(result.invoice)
+    has_low_confidence = any(fc.confidence == "low" for fc in result.field_confidences)
+    has_validation_error = any(i.severity == "error" for i in result.validation_issues)
+    result.needs_review = has_low_confidence or has_validation_error
+    return result
+
+def run_extraction():
+    ingested_files = ingest_all_samples()
+    OUTPUT_DIR.mkdir(exist_ok=True)
+
+    print(f"\nExtracting {len(ingested_files)} file(s)...\n")
+
+    flagged_files = []
+    failed_files = []
+
+    for ingested in ingested_files:
+        print(f"Processing {ingested.path.name} ({ingested.kind})...")
+
+        try:
+            result = extract_invoice(ingested)
+        except Exception as e:
+            print(f"    FAILED after retries: {e.__class__.__name__}: {str(e)[:300]}\n")
+            failed_files.append(ingested.path.name)
+            continue
+
+        if result is None:
+            print(f"    FAILED (model output could not be parsed)\n")
+            failed_files.append(ingested.path.name)
+            continue
+
+        output_path = OUTPUT_DIR / f"{ingested.path.stem}.json"
+        output_path.write_text(result.model_dump_json(indent=2))
+
+        status = "  ⚠ NEEDS REVIEW" if result.needs_review else ""
+        print(f"    Saved → {output_path.name} (via {result.model_used}){status}")
+
+        if result.needs_review:
+            flagged_files.append(ingested.path.name)
+
+        low_fields = [fc.field for fc in result.field_confidences if fc.confidence == "low"]
+        if low_fields:
+            print(f"      low confidence: {', '.join(low_fields)}")
+        for issue in result.validation_issues:
+            print(f"      [{issue.severity}] {issue.message}")
+        print()
+
+        time.sleep(2)
+
+    succeeded = len(ingested_files) - len(failed_files)
+    print(f"\nDone: {succeeded} extracted, {len(failed_files)} failed, {len(flagged_files)} flagged for review.")
+
+    if flagged_files:
+        print("\nFlagged for review:")
+        for f in flagged_files:
+            print(f"  - {f}")
+    if failed_files:
+        print("\nFailed (just re-run to retry these):")
+        for f in failed_files:
+            print(f"  - {f}")
+
+if __name__ == "__main__":
+    run_extraction()

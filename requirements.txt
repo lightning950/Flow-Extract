@@ -1,0 +1,11 @@
+pdfplumber
+pymupdf
+pydantic
+streamlit
+pillow
+google-genai
+python-dotenv
+fpdf2
+python-dateutil
+python-dateutil
+fpdf2

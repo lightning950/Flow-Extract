@@ -1,0 +1,35 @@
+# Secrets & Local Environment (NEVER push API keys)
+.env
+.env.local
+.env.*.local
+
+# Virtual Environment (large machine-specific binaries)
+venv/
+.venv/
+env/
+ENV/
+
+# Python Cache & Bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.mypy_cache/
+
+# Pipeline Generated Output (can be re-generated anytime by running extract.py)
+output/
+
+# OS-specific clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+
+# IDE settings
+.vscode/
+.idea/
+
+output/
+samples/
+benchmark/
