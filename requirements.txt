@@ -10,3 +10,6 @@ python-dateutil
 fastapi
 uvicorn
 pandas
+openpyxl
+openpyxl
+

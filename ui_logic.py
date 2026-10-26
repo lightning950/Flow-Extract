@@ -153,6 +153,96 @@ def generate_export_zip(results: list[tuple[Path | None, Path, ExtractionResult]
     return zip_buffer.getvalue()
 
 
+def generate_export_excel(results: list[tuple[Path | None, Path, ExtractionResult]]) -> bytes:
+    """
+    Generate an in-memory Microsoft Excel (.xlsx) workbook containing:
+    1. Invoices_Summary - Top-level financial & statutory compliance records
+    2. Itemized_Lines - Granular line items breakdown
+    Styled with professional header formatting and auto-fitted columns.
+    """
+    import openpyxl
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    inv_rows = []
+    item_rows = []
+
+    for src_path, json_path, res in results:
+        inv = res.invoice
+        status = "Needs Review" if res.needs_review else ("Human Corrected" if res.human_reviewed else "Auto-Approved")
+        inv_rows.append({
+            "File Name": json_path.stem,
+            "Source Type": src_path.suffix.lower().replace(".", "") if src_path else "unknown",
+            "Vendor": inv.vendor_name or "Unknown",
+            "Invoice Number": inv.invoice_number or "—",
+            "Date": inv.invoice_date or "—",
+            "Currency": (inv.currency or "INR").upper(),
+            "Vendor GSTIN": inv.vendor_gstin or "—",
+            "Customer GSTIN": inv.customer_gstin or "—",
+            "Subtotal": inv.subtotal,
+            "CGST": inv.cgst,
+            "SGST": inv.sgst,
+            "IGST": inv.igst,
+            "Tax Total": inv.tax,
+            "Total Amount": inv.total,
+            "Status": status,
+            "Issues Count": len(res.validation_issues),
+            "Line Items Count": len(inv.line_items),
+            "Model Used": res.model_used or "gemini",
+        })
+
+        for idx, item in enumerate(inv.line_items, 1):
+            item_rows.append({
+                "Invoice ID": json_path.stem,
+                "Invoice Number": inv.invoice_number or "—",
+                "Vendor": inv.vendor_name or "Unknown",
+                "Line #": idx,
+                "Description": item.description,
+                "Quantity": item.quantity,
+                "Unit Price": item.unit_price,
+                "Item Total": item.total,
+                "Grouped With": item.grouped_with or "",
+            })
+
+    output_buffer = io.BytesIO()
+    with pd.ExcelWriter(output_buffer, engine="openpyxl") as writer:
+        df_inv = pd.DataFrame(inv_rows)
+        df_items = pd.DataFrame(item_rows)
+
+        df_inv.to_excel(writer, sheet_name="Invoices_Summary", index=False)
+        df_items.to_excel(writer, sheet_name="Itemized_Lines", index=False)
+
+        wb = writer.book
+        header_fill = PatternFill(start_color="18181B", end_color="18181B", fill_type="solid")
+        header_font = Font(name="Segoe UI", size=10, bold=True, color="FFFFFF")
+        regular_font = Font(name="Segoe UI", size=10)
+        border_thin = Border(
+            bottom=Side(style="thin", color="E4E4E7"),
+            right=Side(style="thin", color="E4E4E7"),
+        )
+
+        for sheet_name in ["Invoices_Summary", "Itemized_Lines"]:
+            ws = wb[sheet_name]
+            for col in range(1, ws.max_column + 1):
+                cell = ws.cell(row=1, column=col)
+                cell.fill = header_fill
+                cell.font = header_font
+                cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+            for row in range(2, ws.max_row + 1):
+                for col in range(1, ws.max_column + 1):
+                    cell = ws.cell(row=row, column=col)
+                    cell.font = regular_font
+                    cell.border = border_thin
+
+            for col in ws.columns:
+                max_len = max(len(str(cell.value or '')) for cell in col)
+                col_letter = get_column_letter(col[0].column)
+                ws.column_dimensions[col_letter].width = max(12, min(max_len + 4, 45))
+
+    return output_buffer.getvalue()
+
+
 def save_correction(json_path: Path, corrected_result: ExtractionResult) -> ExtractionResult:
     """
     Persist a human-edited ExtractionResult and re-run deterministic validation.

@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import type { KPIs, InvoiceSummaryItem, InvoiceDetailResponse } from './types';
-import { fetchMetrics, fetchInvoices, fetchInvoiceDetail, saveInvoiceCorrection } from './api/client';
-import { Sidebar } from './components/Sidebar';
+import { fetchMetrics, fetchInvoices, fetchInvoiceDetail, saveInvoiceCorrection, uploadInvoiceFile } from './api/client';
+import { TopNav } from './components/TopNav';
 import { Queue } from './components/Queue';
 import { Viewer } from './components/Viewer';
 import { AuditDrawer } from './components/AuditDrawer';
@@ -17,6 +17,9 @@ export function App() {
   const [isLoadingQueue, setIsLoadingQueue] = useState(true);
   const [isLoadingDetail, setIsLoadingDetail] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [isUploading, setIsUploading] = useState(false);
+  const [uploadFileName, setUploadFileName] = useState('');
+  const [uploadError, setUploadError] = useState<string | null>(null);
 
   // Sync theme with data-theme attribute on root
   useEffect(() => {
@@ -150,33 +153,61 @@ export function App() {
     loadData();
   };
 
+  const handleUploadFile = async (file: File) => {
+    setIsUploading(true);
+    setUploadFileName(file.name);
+    setUploadError(null);
+    try {
+      const result = await uploadInvoiceFile(file);
+      await loadData();
+      setSelectedId(result.id);
+      showToast(`'${file.name}' extracted & audited successfully`);
+    } catch (err: any) {
+      console.error('Invoice upload failed:', err);
+      const detail = err.response?.data?.detail || err.message || 'Failed to extract invoice';
+      setUploadError(detail);
+      showToast(`Import error: ${detail}`);
+    } finally {
+      setIsUploading(false);
+      setUploadFileName('');
+    }
+  };
+
   const vendorName = currentInvoice?.invoice?.vendor_name || 'Document Detail';
   const invoiceNum = currentInvoice?.invoice?.invoice_number || 'UNKNOWN';
 
   return (
-    <div className="app" id="app">
-      {/* Column 1: Sidebar */}
-      <Sidebar
+    <div className="app-shell" id="app">
+      {/* Unified Executive Top Navigation Bar */}
+      <TopNav
         kpis={kpis}
-        activeFilter={filter}
-        onSelectFilter={(f) => setFilter(f)}
+        totalInvoices={invoices.length}
         theme={theme}
         onToggleTheme={toggleTheme}
+        onUploadFile={handleUploadFile}
+        isUploading={isUploading}
+        uploadFileName={uploadFileName}
       />
 
-      {/* Column 2: Inbox List */}
-      <Queue
-        invoices={invoices}
-        kpis={kpis}
-        selectedId={selectedId}
-        onSelect={(id) => setSelectedId(id)}
-        isLoading={isLoadingQueue}
-        filter={filter}
-        onFilterChange={(f) => setFilter(f)}
-      />
+      {/* Main 2-Column Application Workspace */}
+      <div className="app-main">
+        {/* Column 1: Document Queue */}
+        <Queue
+          invoices={invoices}
+          selectedId={selectedId}
+          onSelect={(id) => setSelectedId(id)}
+          isLoading={isLoadingQueue}
+          filter={filter}
+          onFilterChange={(f) => setFilter(f)}
+          onDropFile={handleUploadFile}
+          isUploading={isUploading}
+          uploadFileName={uploadFileName}
+          uploadError={uploadError}
+          onDismissError={() => setUploadError(null)}
+        />
 
-      {/* Column 3: Document & Extracted Data Detail */}
-      <section className="detail" aria-label="Document">
+        {/* Column 2: Document & Extracted Data Detail */}
+        <section className="detail" aria-label="Document">
         {/* Detail Header */}
         <header className="detail-head">
           <div className="crumbs">
@@ -289,6 +320,7 @@ export function App() {
           />
         </div>
       </section>
+      </div>
 
       {/* Floating Toast Notification */}
       <div className={`toast ${toastMessage ? 'show' : ''}`} id="toast" role="status" aria-live="polite">

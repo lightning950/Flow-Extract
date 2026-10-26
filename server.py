@@ -17,20 +17,21 @@ from pathlib import Path
 from typing import Any, Optional
 
 import pymupdf as fitz
-from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi import FastAPI, File, HTTPException, Query, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from api.explainers import humanize_confidence_warning, humanize_issue
-from extract import ExtractionResult, Invoice
-from ingest import parse_eml_text
+from extract import ExtractionResult, Invoice, extract_invoice
+from ingest import ingest_file, parse_eml_text
 from validate import validate_invoice
 from ui_logic import (
     OUTPUT_DIR,
     SAMPLES_DIR,
     compute_kpis,
     find_sample_file,
+    generate_export_excel,
     generate_export_zip,
     load_results,
     save_correction,
@@ -276,6 +277,78 @@ def download_export():
         media_type="application/zip",
         headers={"Content-Disposition": 'attachment; filename="invoices_batch_export.zip"'},
     )
+
+
+@app.get("/api/export/excel")
+def download_export_excel():
+    """Generates and streams the structured Microsoft Excel (.xlsx) accounting workbook."""
+    results = load_results()
+    if not results:
+        raise HTTPException(status_code=400, detail="No extracted records to export")
+
+    excel_bytes = generate_export_excel(results)
+    return Response(
+        content=excel_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="invoices_export.xlsx"'},
+    )
+
+
+@app.post("/api/invoices/upload")
+async def upload_invoice(file: UploadFile = File(...)):
+    """
+    Accepts an uploaded invoice file (.pdf, .png, .jpg, .jpeg, .webp, .eml),
+    saves to samples/, runs ingestion & Gemini LLM extraction, applies
+    deterministic statutory validation, persists the output record,
+    and returns the freshly audited invoice data.
+    """
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="File name is missing")
+
+    filename = Path(file.filename).name
+    ext = Path(filename).suffix.lower()
+    allowed_exts = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".eml"}
+    if ext not in allowed_exts:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported format '{ext}'. Allowed formats: {', '.join(allowed_exts)}",
+        )
+
+    SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
+    target_sample_path = SAMPLES_DIR / filename
+
+    # Save file contents to samples/
+    contents = await file.read()
+    target_sample_path.write_bytes(contents)
+
+    # 1. Ingest file into normalized format
+    try:
+        ingested = ingest_file(target_sample_path)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to ingest file: {e}")
+
+    # 2. Extract structured fields with Gemini
+    try:
+        extraction_result = extract_invoice(ingested)
+        if not extraction_result:
+            raise HTTPException(status_code=500, detail="LLM extraction failed to produce valid structure")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Extraction failed: {e}")
+
+    # 3. Apply deterministic statutory validation
+    extraction_result.validation_issues = validate_invoice(extraction_result.invoice)
+    extraction_result.needs_review = any(
+        i.severity == "error" for i in extraction_result.validation_issues
+    )
+    extraction_result.human_reviewed = False
+
+    # 4. Save to output/
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    json_path = OUTPUT_DIR / f"{target_sample_path.stem}.json"
+    json_path.write_text(extraction_result.model_dump_json(indent=2), encoding="utf-8")
+
+    # Return full detail matching get_invoice_detail
+    return get_invoice_detail(target_sample_path.stem)
 
 
 # Mount pre-built React frontend if present

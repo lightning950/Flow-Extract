@@ -49,3 +49,17 @@ export const getExportUrl = (): string => {
   return '/api/export';
 };
 
+
+export const getExportExcelUrl = (): string => {
+  return '/api/export/excel';
+};
+
+export const uploadInvoiceFile = async (file: File): Promise<InvoiceDetailResponse> => {
+  const formData = new FormData();
+  formData.append('file', file);
+  const { data } = await api.post<InvoiceDetailResponse>('/invoices/upload', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 90000, // LLM extraction can take up to 20-30s
+  });
+  return data;
+};

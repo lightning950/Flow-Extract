@@ -1,27 +1,56 @@
 import React, { useState } from 'react';
-import type { InvoiceSummaryItem, KPIs } from '../types';
+import type { InvoiceSummaryItem } from '../types';
 import { getInitials, getHue, formatMoney } from '../utils/format';
 
 interface QueueProps {
   invoices: InvoiceSummaryItem[];
-  kpis: KPIs | null;
   selectedId: string | null;
   onSelect: (id: string) => void;
   isLoading: boolean;
   filter: string;
   onFilterChange: (f: string) => void;
+  onDropFile?: (file: File) => void;
+  isUploading?: boolean;
+  uploadFileName?: string;
+  uploadError?: string | null;
+  onDismissError?: () => void;
 }
 
 export const Queue: React.FC<QueueProps> = ({
   invoices,
-  kpis,
   selectedId,
   onSelect,
   isLoading,
   filter,
   onFilterChange,
+  onDropFile,
+  isUploading,
+  uploadFileName,
+  uploadError,
+  onDismissError,
 }) => {
   const [search, setSearch] = useState('');
+  const [isDragOver, setIsDragOver] = useState(false);
+
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDragOver(true);
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+      setIsDragOver(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDragOver(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file && onDropFile) {
+      onDropFile(file);
+    }
+  };
 
   const filtered = invoices.filter((item) => {
     if (filter === 'NEEDS_REVIEW' && !item.needs_review) return false;
@@ -38,13 +67,28 @@ export const Queue: React.FC<QueueProps> = ({
 
   const needsReviewCount = invoices.filter((i) => i.needs_review).length;
   const approvedCount = invoices.filter((i) => !i.needs_review).length;
-  const stpRate = kpis?.stp_rate ?? 95.8;
 
   return (
-    <section className="inbox" aria-label="Inbox">
+    <section
+      className={`inbox ${isDragOver ? 'drag-active' : ''}`}
+      aria-label="Invoice Queue"
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
       <header className="inbox-head">
+        {/* Clean Queue Header */}
         <div className="inbox-title">
-          <h1>Inbox</h1>
+          <div className="inbox-title-left">
+            <h2>Invoices</h2>
+            <span className="inbox-count-badge">{invoices.length}</span>
+          </div>
+
+          {needsReviewCount > 0 ? (
+            <span className="badge warn plain">{needsReviewCount} review needed</span>
+          ) : (
+            <span className="badge ok plain">All passed</span>
+          )}
         </div>
 
         {/* Search */}
@@ -56,17 +100,17 @@ export const Queue: React.FC<QueueProps> = ({
           <input
             id="search-input"
             type="search"
-            placeholder="Search vendor or invoice"
+            placeholder="Search vendor or invoice #"
             autoComplete="off"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            aria-label="Search inbox"
+            aria-label="Search invoices"
           />
           <kbd>/</kbd>
         </label>
 
-        {/* Segmented Control */}
-        <div className="seg" role="tablist" aria-label="Filter by status">
+        {/* Balanced Segmented Tabs */}
+        <div className="seg" role="tablist" aria-label="Filter invoices by status">
           <button
             role="tab"
             aria-selected={filter === 'NEEDS_REVIEW'}
@@ -91,15 +135,50 @@ export const Queue: React.FC<QueueProps> = ({
         </div>
       </header>
 
-      {/* Stat Strip */}
-      <div className="inbox-stat">
-        <span>
-          <b>{stpRate.toFixed(1)}%</b> processed without review
-        </span>
-      </div>
+      {/* Uploading Status Banner */}
+      {isUploading && (
+        <div className="upload-banner">
+          <span className="spinner-sm" aria-hidden="true" />
+          <div className="upload-banner-info">
+            <strong>Extracting {uploadFileName}...</strong>
+            <span>Gemini multimodal OCR & compliance audit</span>
+          </div>
+        </div>
+      )}
 
-      {/* Rows */}
-      <ul className="list" id="list" role="listbox" aria-label="Documents">
+      {/* Upload Error Banner */}
+      {uploadError && (
+        <div className="upload-error-banner">
+          <div className="upload-error-info">
+            <strong>Import Failed</strong>
+            <span>{uploadError}</span>
+          </div>
+          {onDismissError && (
+            <button
+              type="button"
+              className="icon-btn-sm"
+              onClick={onDismissError}
+              aria-label="Dismiss error"
+            >
+              ✕
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Drag Over Notice */}
+      {isDragOver && (
+        <div className="dropzone-notice">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+            <path d="M12 4v12m-4-4l4-4 4 4" strokeLinecap="round" strokeLinejoin="round" />
+            <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" strokeLinecap="round" />
+          </svg>
+          <span>Drop file to import & extract</span>
+        </div>
+      )}
+
+      {/* Documents List */}
+      <ul className="list" id="list" role="listbox" aria-label="Document list">
         {isLoading && invoices.length === 0 ? (
           <li className="empty">
             <strong>Loading documents...</strong>
@@ -107,8 +186,8 @@ export const Queue: React.FC<QueueProps> = ({
           </li>
         ) : filtered.length === 0 ? (
           <li className="empty">
-            <strong>No matching documents</strong>
-            Try searching for a different vendor or invoice number.
+            <strong>No matching invoices</strong>
+            Try searching for a different vendor or reference number.
           </li>
         ) : (
           filtered.map((inv) => {
