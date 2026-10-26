@@ -1,29 +1,32 @@
 import React, { useState, useEffect } from 'react';
 import type { InvoiceDetailResponse, InvoiceData, LineItem } from '../types';
-import {
-  AlertTriangle,
-  CheckCircle,
-  Save,
-  Check,
-  Plus,
-  Trash2,
-  FileCheck2,
-  DollarSign,
-  Building,
-  Hash,
-} from 'lucide-react';
+import { formatMoney } from '../utils/format';
 import { saveInvoiceCorrection } from '../api/client';
+
+interface ActivityEvent {
+  icon: string;
+  tone?: string;
+  text: string;
+  time: string;
+}
 
 interface AuditDrawerProps {
   invoice: InvoiceDetailResponse | null;
   onUpdated: (updated: InvoiceDetailResponse) => void;
+  onSaveToast?: () => void;
 }
 
-export const AuditDrawer: React.FC<AuditDrawerProps> = ({ invoice, onUpdated }) => {
+export const AuditDrawer: React.FC<AuditDrawerProps> = ({
+  invoice,
+  onUpdated,
+  onSaveToast,
+}) => {
+  const [tab, setTab] = useState<'review' | 'activity'>('review');
   const [formData, setFormData] = useState<Partial<InvoiceData>>({});
   const [lineItems, setLineItems] = useState<LineItem[]>([]);
   const [isSaving, setIsSaving] = useState(false);
-  const [saveSuccess, setSaveSuccess] = useState(false);
+  const [commentText, setCommentText] = useState('');
+  const [localActivity, setLocalActivity] = useState<ActivityEvent[]>([]);
 
   useEffect(() => {
     if (invoice && invoice.invoice) {
@@ -45,14 +48,55 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({ invoice, onUpdated }) 
         total: inv.total,
       });
       setLineItems(inv.line_items ? [...inv.line_items] : []);
-      setSaveSuccess(false);
+
+      // Seed initial activity timeline
+      const evs: ActivityEvent[] = [
+        {
+          icon: 'mail',
+          text: `Received <b>${invoice.source_file || invoice.id}</b> via pipeline ingestion`,
+          time: 'Today, 14:20',
+        },
+        {
+          icon: 'spark',
+          text: `Extracted structured entities by <b>${invoice.model_used || 'gemini-3.5-flash-lite'}</b>`,
+          time: 'Today, 14:21',
+        },
+      ];
+      if (invoice.humanized_issues && invoice.humanized_issues.length > 0) {
+        invoice.humanized_issues.forEach((iss) => {
+          evs.push({
+            icon: 'warn',
+            tone: 'warn',
+            text: `Flagged: <b>${iss.title}</b>`,
+            time: 'Today, 14:21',
+          });
+        });
+      } else {
+        evs.push({
+          icon: 'check',
+          tone: 'ok',
+          text: 'Passed all statutory and arithmetic validation rules',
+          time: 'Today, 14:21',
+        });
+      }
+      if (invoice.human_reviewed) {
+        evs.push({
+          icon: 'check',
+          tone: 'ok',
+          text: '<b>Reviewer</b> verified and approved document',
+          time: 'Just now',
+        });
+      }
+      setLocalActivity(evs);
     }
   }, [invoice]);
 
   if (!invoice) {
     return (
-      <aside className="w-[480px] bg-slate-900 border-l border-slate-800 p-6 flex items-center justify-center text-slate-500 text-xs shrink-0 select-none">
-        No document selected.
+      <aside className="panel" aria-label="Extracted data">
+        <div style={{ flex: 1, display: 'grid', placeItems: 'center', color: 'var(--text-3)', fontSize: 'var(--fs-sm)' }}>
+          No document selected.
+        </div>
       </aside>
     );
   }
@@ -65,22 +109,20 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({ invoice, onUpdated }) 
     const updated = [...lineItems];
     updated[index] = { ...updated[index], [field]: value };
 
-    // Auto-calculate line item total if quantity or unit_price changes
     if (field === 'quantity' || field === 'unit_price') {
       const q = field === 'quantity' ? parseFloat(value) : (updated[index].quantity || 0);
       const u = field === 'unit_price' ? parseFloat(value) : (updated[index].unit_price || 0);
       if (!isNaN(q) && !isNaN(u)) {
-        updated[index].total = parseFloat((q * u).toFixed(2));
+        updated[index].total = Math.round(q * u * 100) / 100;
       }
     }
-
     setLineItems(updated);
   };
 
   const addLineItem = () => {
     setLineItems([
       ...lineItems,
-      { description: 'New item', quantity: 1, unit_price: 0, total: 0 },
+      { description: '', quantity: 1, unit_price: 0, total: 0 },
     ]);
   };
 
@@ -88,18 +130,14 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({ invoice, onUpdated }) 
     setLineItems(lineItems.filter((_, i) => i !== index));
   };
 
-  const handleSave = async (forceApprove = false) => {
+  const handleSave = async () => {
     setIsSaving(true);
     try {
-      const updatedInvoiceData: InvoiceData = {
+      const payload: InvoiceData = {
         ...formData,
         line_items: lineItems,
       };
-
-      const res = await saveInvoiceCorrection(invoice.id, updatedInvoiceData, forceApprove);
-      setSaveSuccess(true);
-      setTimeout(() => setSaveSuccess(false), 3000);
-
+      const res = await saveInvoiceCorrection(invoice.id, payload);
       onUpdated({
         ...invoice,
         invoice: res.invoice,
@@ -107,6 +145,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({ invoice, onUpdated }) 
         human_reviewed: res.human_reviewed,
         humanized_issues: res.humanized_issues || [],
       });
+      onSaveToast?.();
     } catch (err) {
       console.error('Failed to save correction:', err);
     } finally {
@@ -114,374 +153,409 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({ invoice, onUpdated }) 
     }
   };
 
+  const handleAddComment = () => {
+    if (!commentText.trim()) return;
+    setLocalActivity([
+      ...localActivity,
+      {
+        icon: 'pen',
+        text: `<b>Note:</b> ${commentText.trim()}`,
+        time: 'Just now',
+      },
+    ]);
+    setCommentText('');
+  };
+
   const lineItemsSum = lineItems.reduce((acc, it) => acc + (Number(it.total) || 0), 0);
   const taxesSum =
     (Number(formData.cgst) || 0) +
     (Number(formData.sgst) || 0) +
     (Number(formData.igst) || 0);
+  const printedTotal = Number(formData.total) || 0;
+  const calcTotal = (formData.subtotal || lineItemsSum) + (formData.tax || taxesSum);
+  const discrepancy = Math.round((printedTotal - calcTotal) * 100) / 100;
 
   return (
-    <aside className="w-[460px] bg-slate-900 border-l border-slate-800 flex flex-col h-full shrink-0 select-none">
-      {/* Header */}
-      <div className="h-11 border-b border-slate-800 px-4 flex items-center justify-between bg-slate-900/90 shrink-0">
-        <div className="flex items-center gap-2">
-          <FileCheck2 className="w-4 h-4 text-indigo-400" />
-          <span className="text-xs font-semibold text-slate-200 uppercase tracking-wider">
-            Audit & Compliance
-          </span>
-        </div>
-        <div className="flex items-center gap-2">
-          <span className="text-[11px] text-slate-400 font-mono">
-            {invoice.model_used || 'gemini-flash'}
-          </span>
-        </div>
+    <aside className="panel" aria-label="Extracted data">
+      {/* Panel Tabs */}
+      <div className="panel-tabs" role="tablist" aria-label="Panel">
+        <button
+          role="tab"
+          aria-selected={tab === 'review'}
+          onClick={() => setTab('review')}
+        >
+          Review
+        </button>
+        <button
+          role="tab"
+          aria-selected={tab === 'activity'}
+          onClick={() => setTab('activity')}
+        >
+          Activity
+        </button>
       </div>
 
-      {/* Scrollable Form Body */}
-      <div className="flex-1 overflow-y-auto p-4 space-y-4">
-        {/* TOP PLAIN-ENGLISH COMPLIANCE BANNER */}
-        {invoice.humanized_issues && invoice.humanized_issues.length > 0 ? (
-          <div className="rounded-lg bg-amber-950/30 border border-amber-800/60 p-3 space-y-3 shadow-sm">
-            <div className="flex items-center gap-2 text-amber-400 text-xs font-semibold">
-              <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span>
-                {invoice.humanized_issues.length === 1
-                  ? '1 Issue Requires Attention'
-                  : `${invoice.humanized_issues.length} Issues Require Attention`}
-              </span>
-            </div>
-
-            <div className="space-y-2">
-              {invoice.humanized_issues.map((issue, idx) => (
-                <div
-                  key={idx}
-                  className="rounded bg-slate-950/70 border border-amber-900/40 p-2.5 text-xs space-y-1"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-slate-200">{issue.title}</span>
-                    <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/20 font-medium">
-                      {issue.category.replace('_', ' ')}
-                    </span>
-                  </div>
-
-                  <p className="text-slate-300 text-[11px] leading-relaxed">
-                    {issue.what_is_wrong}
-                  </p>
-
-                  <div className="pt-1 text-[11px] text-amber-300/95 font-medium flex items-start gap-1">
-                    <span className="text-amber-400">Action:</span>
-                    <span>{issue.action_needed}</span>
+      <div className="panel-scroll" id="panel">
+        {tab === 'activity' ? (
+          /* Activity Timeline */
+          <div style={{ display: 'grid', gap: 'var(--sp-6)' }}>
+            <div className="timeline">
+              {localActivity.map((ev, idx) => (
+                <div key={idx} className={`ev ${ev.tone || ''}`}>
+                  <span className="ev-icon">
+                    {ev.icon === 'mail' && (
+                      <svg viewBox="0 0 16 16" aria-hidden="true">
+                        <rect x="2" y="3.5" width="12" height="9" rx="1.5" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                        <path d="M2.5 4.5L8 8.5l5.5-4" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                      </svg>
+                    )}
+                    {ev.icon === 'spark' && (
+                      <svg viewBox="0 0 16 16" aria-hidden="true">
+                        <path d="M8 2l1.4 4.1L13.5 8l-4.1 1.4L8 13.5 6.6 9.4 2.5 8l4.1-1.9z" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
+                      </svg>
+                    )}
+                    {ev.icon === 'warn' && (
+                      <svg viewBox="0 0 16 16" aria-hidden="true">
+                        <path d="M8 2.2l6 10.6H2z" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+                        <path d="M8 6.5v3" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                        <circle cx="8" cy="11.3" r=".85" fill="currentColor" />
+                      </svg>
+                    )}
+                    {ev.icon === 'check' && (
+                      <svg viewBox="0 0 16 16" aria-hidden="true">
+                        <path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+                      </svg>
+                    )}
+                    {ev.icon === 'pen' && (
+                      <svg viewBox="0 0 16 16" aria-hidden="true">
+                        <path d="M10.5 2.5l3 3-8 8H2.5v-3z" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+                      </svg>
+                    )}
+                  </span>
+                  <div className="ev-text">
+                    <span dangerouslySetInnerHTML={{ __html: ev.text }} />
+                    <span className="ev-time">{ev.time}</span>
                   </div>
                 </div>
               ))}
             </div>
+
+            <div className="comment">
+              <textarea
+                placeholder="Add audit note or internal comment..."
+                value={commentText}
+                onChange={(e) => setCommentText(e.target.value)}
+              />
+              <div>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={handleAddComment}
+                >
+                  Post note
+                </button>
+              </div>
+            </div>
           </div>
         ) : (
-          <div className="rounded-lg bg-emerald-950/30 border border-emerald-800/50 p-3 flex items-start gap-2.5 text-xs text-emerald-300 shadow-sm">
-            <CheckCircle className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-            <div>
-              <div className="font-semibold text-emerald-200">
-                {invoice.human_reviewed ? 'Human Verified & Approved' : 'Deterministic Checks Passed (STP Approved)'}
+          /* Review Tab */
+          <>
+            {/* 1. Mismatch / Attention Alert */}
+            {invoice.humanized_issues && invoice.humanized_issues.length > 0 ? (
+              <div className="alert" role="alert">
+                <div className="alert-head">
+                  <span className="alert-icon" aria-hidden="true">
+                    <svg viewBox="0 0 16 16">
+                      <path d="M8 2.2l6 10.6H2z" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+                      <path d="M8 6.5v3" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                      <circle cx="8" cy="11.3" r=".85" fill="currentColor" />
+                    </svg>
+                  </span>
+                  <div>
+                    <div className="alert-title">{invoice.humanized_issues[0].title}</div>
+                    <div className="alert-body">{invoice.humanized_issues[0].what_is_wrong}</div>
+                  </div>
+                </div>
+
+                {Math.abs(discrepancy) > 0.05 && (
+                  <div className="recon">
+                    <div>
+                      <span>Line items sum</span>
+                      <b>{formatMoney(lineItemsSum, formData.currency)}</b>
+                    </div>
+                    {taxesSum > 0 && (
+                      <div>
+                        <span>Taxes</span>
+                        <b>+{formatMoney(taxesSum, formData.currency)}</b>
+                      </div>
+                    )}
+                    <div className="sum">
+                      <span>Calculated total</span>
+                      <b>{formatMoney(calcTotal, formData.currency)}</b>
+                    </div>
+                    <div className="diff">
+                      <span>Discrepancy</span>
+                      <b>{discrepancy > 0 ? `+${formatMoney(discrepancy, formData.currency)}` : formatMoney(discrepancy, formData.currency)}</b>
+                    </div>
+                  </div>
+                )}
+
+                <div className="alert-actions">
+                  <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-2)' }}>
+                    <b>Action needed:</b> {invoice.humanized_issues[0].action_needed}
+                  </span>
+                </div>
               </div>
-              <p className="text-[11px] text-emerald-300/80 mt-0.5 leading-relaxed">
-                All statutory rules passed: Mod-36 GSTIN checksum verified, twin taxes reconciled, and line items match invoice totals.
-              </p>
-            </div>
-          </div>
-        )}
+            ) : (
+              <div className="alert done" role="status">
+                <div className="alert-head">
+                  <span className="alert-icon" aria-hidden="true">
+                    <svg viewBox="0 0 16 16">
+                      <path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </span>
+                  <div>
+                    <div className="alert-title">Deterministic Checks Passed</div>
+                    <div className="alert-body">
+                      {invoice.human_reviewed
+                        ? 'Document verified and approved by reviewer.'
+                        : 'Straight-through processed without human touch. GSTIN checksum, twin taxes, and totals reconcile.'}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
 
-        {/* SECTION 1: HEADER & STATUTORY */}
-        <div className="rounded-lg bg-slate-950/60 border border-slate-800 p-3 space-y-3">
-          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-300">
-            <Building className="w-3.5 h-3.5 text-indigo-400" />
-            <span>Document & Entity Details</span>
-          </div>
+            {/* 2. Details Properties List */}
+            <section aria-labelledby="sec-details">
+              <div className="sec-head">
+                <h3 id="sec-details">Details</h3>
+                <button
+                  type="button"
+                  className="link"
+                  onClick={handleSave}
+                  disabled={isSaving}
+                  style={{ fontSize: 'var(--fs-xs)' }}
+                >
+                  {isSaving ? 'Saving...' : 'Save changes'}
+                </button>
+              </div>
+              <div className="props">
+                <div className="prop">
+                  <label htmlFor="p-vendor">Vendor</label>
+                  <div className="prop-val">
+                    <input
+                      id="p-vendor"
+                      className="edit"
+                      value={formData.vendor_name || ''}
+                      onChange={(e) => handleInputChange('vendor_name', e.target.value)}
+                    />
+                  </div>
+                </div>
 
-          <div className="grid grid-cols-2 gap-2 text-xs">
-            <div className="col-span-2 space-y-1">
-              <label className="text-[11px] text-slate-400 font-medium">Vendor Name</label>
-              <input
-                type="text"
-                value={formData.vendor_name || ''}
-                onChange={(e) => handleInputChange('vendor_name', e.target.value)}
-                className="w-full bg-slate-900 border border-slate-800 rounded px-2.5 py-1.5 text-slate-200 focus:outline-none focus:border-indigo-500 font-medium"
-              />
-            </div>
+                <div className="prop">
+                  <label htmlFor="p-date">Invoice date</label>
+                  <div className="prop-val">
+                    <input
+                      id="p-date"
+                      className="edit"
+                      value={formData.invoice_date || ''}
+                      onChange={(e) => handleInputChange('invoice_date', e.target.value)}
+                      placeholder="YYYY-MM-DD"
+                    />
+                  </div>
+                </div>
 
-            <div className="space-y-1">
-              <label className="text-[11px] text-slate-400 font-medium">Invoice Number</label>
-              <input
-                type="text"
-                value={formData.invoice_number || ''}
-                onChange={(e) => handleInputChange('invoice_number', e.target.value)}
-                className="w-full bg-slate-900 border border-slate-800 rounded px-2.5 py-1.5 font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
-              />
-            </div>
+                <div className="prop">
+                  <label htmlFor="p-num">Invoice number</label>
+                  <div className="prop-val">
+                    <input
+                      id="p-num"
+                      className="edit"
+                      value={formData.invoice_number || ''}
+                      onChange={(e) => handleInputChange('invoice_number', e.target.value)}
+                    />
+                  </div>
+                </div>
 
-            <div className="space-y-1">
-              <label className="text-[11px] text-slate-400 font-medium">Invoice Date</label>
-              <input
-                type="text"
-                value={formData.invoice_date || ''}
-                onChange={(e) => handleInputChange('invoice_date', e.target.value)}
-                placeholder="YYYY-MM-DD"
-                className="w-full bg-slate-900 border border-slate-800 rounded px-2.5 py-1.5 font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
-              />
-            </div>
+                <div className="prop">
+                  <label htmlFor="p-vgstin">Vendor GSTIN</label>
+                  <div className="prop-val">
+                    {formData.vendor_gstin ? (
+                      <input
+                        id="p-vgstin"
+                        className="edit"
+                        value={formData.vendor_gstin}
+                        onChange={(e) => handleInputChange('vendor_gstin', e.target.value.toUpperCase())}
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        className="link"
+                        onClick={() => handleInputChange('vendor_gstin', '27AAAAA0000A1Z5')}
+                      >
+                        + Add GSTIN
+                      </button>
+                    )}
+                  </div>
+                </div>
 
-            <div className="space-y-1">
-              <label className="text-[11px] text-slate-400 font-medium">Vendor GSTIN</label>
-              <input
-                type="text"
-                value={formData.vendor_gstin || ''}
-                onChange={(e) => handleInputChange('vendor_gstin', e.target.value.toUpperCase())}
-                placeholder="22AAAAA0000A1Z5"
-                className="w-full bg-slate-900 border border-slate-800 rounded px-2.5 py-1.5 font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
-              />
-            </div>
+                <div className="prop">
+                  <label htmlFor="p-cgstin">Customer GSTIN</label>
+                  <div className="prop-val">
+                    <input
+                      id="p-cgstin"
+                      className="edit"
+                      value={formData.customer_gstin || ''}
+                      placeholder="Optional"
+                      onChange={(e) => handleInputChange('customer_gstin', e.target.value.toUpperCase())}
+                    />
+                  </div>
+                </div>
 
-            <div className="space-y-1">
-              <label className="text-[11px] text-slate-400 font-medium">Buyer / Customer GSTIN</label>
-              <input
-                type="text"
-                value={formData.customer_gstin || ''}
-                onChange={(e) => handleInputChange('customer_gstin', e.target.value.toUpperCase())}
-                placeholder="Optional"
-                className="w-full bg-slate-900 border border-slate-800 rounded px-2.5 py-1.5 font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
-              />
-            </div>
-          </div>
-        </div>
+                <div className="prop">
+                  <label htmlFor="p-curr">Currency</label>
+                  <div className="prop-val">
+                    <input
+                      id="p-curr"
+                      className="edit"
+                      value={formData.currency || 'INR'}
+                      onChange={(e) => handleInputChange('currency', e.target.value.toUpperCase())}
+                    />
+                  </div>
+                </div>
+              </div>
+            </section>
 
-        {/* SECTION 2: LINE ITEMS GRID */}
-        <div className="rounded-lg bg-slate-950/60 border border-slate-800 p-3 space-y-2">
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-300">
-            <div className="flex items-center gap-1.5">
-              <Hash className="w-3.5 h-3.5 text-indigo-400" />
-              <span>Extracted Line Items ({lineItems.length})</span>
-            </div>
-            <button
-              onClick={addLineItem}
-              className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-400 hover:text-indigo-300"
-            >
-              <Plus className="w-3 h-3" />
-              <span>Add Row</span>
-            </button>
-          </div>
+            {/* 3. Line Items Table */}
+            <section aria-labelledby="sec-lines">
+              <div className="sec-head">
+                <h3 id="sec-lines">Line items</h3>
+                <span>{lineItems.length} {lineItems.length === 1 ? 'item' : 'items'}</span>
+              </div>
+              <table className="items" aria-label="Line items">
+                <thead>
+                  <tr>
+                    <th>Description</th>
+                    <th className="num" style={{ width: '48px' }}>Qty</th>
+                    <th className="num" style={{ width: '76px' }}>Rate</th>
+                    <th className="num" style={{ width: '84px' }}>Amount</th>
+                    <th className="rm"></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {lineItems.map((item, idx) => (
+                    <tr key={idx}>
+                      <td>
+                        <div className="desc-wrap">
+                          <input
+                            className="cell"
+                            value={item.description}
+                            onChange={(e) => handleLineItemChange(idx, 'description', e.target.value)}
+                            placeholder="Item description"
+                          />
+                        </div>
+                      </td>
+                      <td>
+                        <input
+                          className="cell num"
+                          type="number"
+                          step="any"
+                          value={item.quantity ?? ''}
+                          onChange={(e) =>
+                            handleLineItemChange(
+                              idx,
+                              'quantity',
+                              e.target.value ? parseFloat(e.target.value) : null
+                            )
+                          }
+                        />
+                      </td>
+                      <td>
+                        <input
+                          className="cell num"
+                          type="number"
+                          step="any"
+                          value={item.unit_price ?? ''}
+                          onChange={(e) =>
+                            handleLineItemChange(
+                              idx,
+                              'unit_price',
+                              e.target.value ? parseFloat(e.target.value) : null
+                            )
+                          }
+                        />
+                      </td>
+                      <td className="amt">
+                        {formatMoney(item.total, formData.currency)}
+                      </td>
+                      <td className="rm">
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          aria-label="Remove item"
+                          onClick={() => removeLineItem(idx)}
+                        >
+                          <svg viewBox="0 0 16 16" aria-hidden="true">
+                            <path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
+                          </svg>
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
 
-          <div className="space-y-1.5">
-            {lineItems.map((item, idx) => (
-              <div
-                key={idx}
-                className="p-2 rounded bg-slate-900 border border-slate-800/80 space-y-1.5 text-xs"
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm add-row"
+                onClick={addLineItem}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <input
-                    type="text"
-                    value={item.description}
-                    onChange={(e) => handleLineItemChange(idx, 'description', e.target.value)}
-                    placeholder="Item description"
-                    className="w-full bg-transparent border-b border-slate-800 pb-0.5 text-slate-200 focus:outline-none focus:border-indigo-500 text-xs font-medium"
-                  />
-                  <button
-                    onClick={() => removeLineItem(idx)}
-                    className="text-slate-500 hover:text-rose-400 p-0.5"
-                    title="Remove item"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                  </button>
-                </div>
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M8 3.5v9M3.5 8h9" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                </svg>
+                Add line item
+              </button>
 
-                <div className="grid grid-cols-3 gap-2">
+              {/* Summary Totals */}
+              <div className="summary">
+                <div>
+                  <span>Subtotal</span>
+                  <b>{formatMoney(formData.subtotal || lineItemsSum, formData.currency)}</b>
+                </div>
+                {(formData.cgst || formData.sgst) ? (
+                  <>
+                    <div>
+                      <span>CGST</span>
+                      <b>+{formatMoney(formData.cgst, formData.currency)}</b>
+                    </div>
+                    <div>
+                      <span>SGST</span>
+                      <b>+{formatMoney(formData.sgst, formData.currency)}</b>
+                    </div>
+                  </>
+                ) : formData.igst ? (
                   <div>
-                    <label className="text-[10px] text-slate-500 block">Qty</label>
-                    <input
-                      type="number"
-                      step="any"
-                      value={item.quantity ?? ''}
-                      onChange={(e) =>
-                        handleLineItemChange(
-                          idx,
-                          'quantity',
-                          e.target.value ? parseFloat(e.target.value) : null
-                        )
-                      }
-                      className="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 text-slate-200 font-mono text-[11px]"
-                    />
+                    <span>IGST</span>
+                    <b>+{formatMoney(formData.igst, formData.currency)}</b>
                   </div>
+                ) : (
                   <div>
-                    <label className="text-[10px] text-slate-500 block">Rate</label>
-                    <input
-                      type="number"
-                      step="any"
-                      value={item.unit_price ?? ''}
-                      onChange={(e) =>
-                        handleLineItemChange(
-                          idx,
-                          'unit_price',
-                          e.target.value ? parseFloat(e.target.value) : null
-                        )
-                      }
-                      className="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 text-slate-200 font-mono text-[11px]"
-                    />
+                    <span>Tax</span>
+                    <b>+{formatMoney(formData.tax || 0, formData.currency)}</b>
                   </div>
+                )}
+                <div className="total">
+                  <span>Total</span>
                   <div>
-                    <label className="text-[10px] text-slate-500 block">Total</label>
-                    <input
-                      type="number"
-                      step="any"
-                      value={item.total ?? ''}
-                      onChange={(e) =>
-                        handleLineItemChange(
-                          idx,
-                          'total',
-                          e.target.value ? parseFloat(e.target.value) : null
-                        )
-                      }
-                      className="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 text-slate-200 font-mono text-[11px] font-semibold text-right"
-                    />
+                    <b>{formatMoney(formData.total, formData.currency)}</b>
                   </div>
                 </div>
               </div>
-            ))}
-          </div>
-
-          <div className="flex justify-between items-center text-[11px] text-slate-400 px-1 pt-1 font-mono">
-            <span>Sum of line items:</span>
-            <span className="font-semibold text-slate-200">
-              {formData.currency} {lineItemsSum.toFixed(2)}
-            </span>
-          </div>
-        </div>
-
-        {/* SECTION 3: FINANCIAL RECONCILIATION */}
-        <div className="rounded-lg bg-slate-950/60 border border-slate-800 p-3 space-y-3">
-          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-300">
-            <DollarSign className="w-3.5 h-3.5 text-indigo-400" />
-            <span>Financial Breakdown</span>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2 text-xs font-mono">
-            <div>
-              <label className="text-[10px] text-slate-400 block font-sans">Subtotal</label>
-              <input
-                type="number"
-                step="any"
-                value={formData.subtotal ?? ''}
-                onChange={(e) =>
-                  handleInputChange(
-                    'subtotal',
-                    e.target.value ? parseFloat(e.target.value) : null
-                  )
-                }
-                className="w-full bg-slate-900 border border-slate-800 rounded px-2.5 py-1 text-slate-200"
-              />
-            </div>
-
-            <div>
-              <label className="text-[10px] text-slate-400 block font-sans">CGST</label>
-              <input
-                type="number"
-                step="any"
-                value={formData.cgst ?? ''}
-                onChange={(e) =>
-                  handleInputChange(
-                    'cgst',
-                    e.target.value ? parseFloat(e.target.value) : null
-                  )
-                }
-                className="w-full bg-slate-900 border border-slate-800 rounded px-2.5 py-1 text-slate-200"
-              />
-            </div>
-
-            <div>
-              <label className="text-[10px] text-slate-400 block font-sans">SGST / UTGST</label>
-              <input
-                type="number"
-                step="any"
-                value={formData.sgst ?? ''}
-                onChange={(e) =>
-                  handleInputChange(
-                    'sgst',
-                    e.target.value ? parseFloat(e.target.value) : null
-                  )
-                }
-                className="w-full bg-slate-900 border border-slate-800 rounded px-2.5 py-1 text-slate-200"
-              />
-            </div>
-
-            <div>
-              <label className="text-[10px] text-slate-400 block font-sans">IGST</label>
-              <input
-                type="number"
-                step="any"
-                value={formData.igst ?? ''}
-                onChange={(e) =>
-                  handleInputChange(
-                    'igst',
-                    e.target.value ? parseFloat(e.target.value) : null
-                  )
-                }
-                className="w-full bg-slate-900 border border-slate-800 rounded px-2.5 py-1 text-slate-200"
-              />
-            </div>
-
-            <div className="col-span-2 pt-1 border-t border-slate-800/60 flex items-center justify-between">
-              <div>
-                <label className="text-[11px] font-sans text-slate-400 block font-medium">
-                  Grand Total ({formData.currency})
-                </label>
-                <span className="text-[10px] text-slate-500 font-sans">
-                  Tax Sum: {taxesSum.toFixed(2)}
-                </span>
-              </div>
-              <input
-                type="number"
-                step="any"
-                value={formData.total ?? ''}
-                onChange={(e) =>
-                  handleInputChange(
-                    'total',
-                    e.target.value ? parseFloat(e.target.value) : null
-                  )
-                }
-                className="w-36 text-right bg-slate-900 border border-indigo-500/50 rounded px-2.5 py-1.5 text-indigo-300 font-bold text-sm"
-              />
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* FOOTER ACTIONS */}
-      <div className="p-3 border-t border-slate-800 bg-slate-900/95 flex items-center justify-between gap-3 shrink-0">
-        <button
-          onClick={() => handleSave(false)}
-          disabled={isSaving}
-          className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition disabled:opacity-50"
-        >
-          {saveSuccess ? (
-            <>
-              <Check className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Saved</span>
-            </>
-          ) : (
-            <>
-              <Save className="w-3.5 h-3.5" />
-              <span>Save Corrections</span>
-            </>
-          )}
-        </button>
-
-        <button
-          onClick={() => handleSave(true)}
-          disabled={isSaving}
-          className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition shadow disabled:opacity-50"
-        >
-          <CheckCircle className="w-3.5 h-3.5" />
-          <span>Approve Invoice</span>
-        </button>
+            </section>
+          </>
+        )}
       </div>
     </aside>
   );
 };
-

@@ -1,22 +1,27 @@
 import React, { useState } from 'react';
-import type { InvoiceSummaryItem } from '../types';
-import { Search, AlertTriangle, CheckCircle, FileCode, Mail, Image as ImageIcon } from 'lucide-react';
+import type { InvoiceSummaryItem, KPIs } from '../types';
+import { getInitials, getHue, formatMoney } from '../utils/format';
 
 interface QueueProps {
   invoices: InvoiceSummaryItem[];
+  kpis: KPIs | null;
   selectedId: string | null;
   onSelect: (id: string) => void;
   isLoading: boolean;
+  filter: string;
+  onFilterChange: (f: string) => void;
 }
 
 export const Queue: React.FC<QueueProps> = ({
   invoices,
+  kpis,
   selectedId,
   onSelect,
   isLoading,
+  filter,
+  onFilterChange,
 }) => {
   const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState<'ALL' | 'NEEDS_REVIEW' | 'APPROVED'>('ALL');
 
   const filtered = invoices.filter((item) => {
     if (filter === 'NEEDS_REVIEW' && !item.needs_review) return false;
@@ -33,143 +38,126 @@ export const Queue: React.FC<QueueProps> = ({
 
   const needsReviewCount = invoices.filter((i) => i.needs_review).length;
   const approvedCount = invoices.filter((i) => !i.needs_review).length;
-
-  const getDocIcon = (type: string) => {
-    const t = type.toLowerCase();
-    if (t === 'eml') return <Mail className="w-3.5 h-3.5 text-sky-400" />;
-    if (['png', 'jpg', 'jpeg', 'webp', 'image'].includes(t)) {
-      return <ImageIcon className="w-3.5 h-3.5 text-violet-400" />;
-    }
-    return <FileCode className="w-3.5 h-3.5 text-slate-400" />;
-  };
-
-  const formatAmount = (val: number | null, cur: string) => {
-    if (val === null || val === undefined) return '—';
-    const symbol = cur === 'USD' ? '$' : cur === 'MYR' ? 'RM ' : '₹';
-    return `${symbol}${val.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-  };
+  const stpRate = kpis?.stp_rate ?? 95.8;
 
   return (
-    <aside className="w-80 border-r border-slate-800 bg-slate-900/50 flex flex-col h-full shrink-0 select-none">
-      {/* Search Header */}
-      <div className="p-3 border-b border-slate-800 space-y-2">
-        <div className="relative">
-          <Search className="w-4 h-4 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+    <section className="inbox" aria-label="Inbox">
+      <header className="inbox-head">
+        <div className="inbox-title">
+          <h1>Inbox</h1>
+        </div>
+
+        {/* Search */}
+        <label className="search" htmlFor="search-input">
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
+            <path d="M10.5 10.5L14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+          </svg>
           <input
-            type="text"
-            placeholder="Search vendor or invoice..."
+            id="search-input"
+            type="search"
+            placeholder="Search vendor or invoice"
+            autoComplete="off"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            className="w-full bg-slate-950 border border-slate-800 rounded-md pl-9 pr-3 py-1.5 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-indigo-500 transition"
+            aria-label="Search inbox"
           />
-        </div>
+          <kbd>/</kbd>
+        </label>
 
-        {/* Filter Tabs */}
-        <div className="grid grid-cols-3 gap-1 p-0.5 bg-slate-950 rounded-lg border border-slate-800 text-[11px]">
+        {/* Segmented Control */}
+        <div className="seg" role="tablist" aria-label="Filter by status">
           <button
-            onClick={() => setFilter('ALL')}
-            className={`py-1 rounded font-medium transition ${
-              filter === 'ALL'
-                ? 'bg-slate-800 text-slate-100 shadow-sm'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
+            role="tab"
+            aria-selected={filter === 'NEEDS_REVIEW'}
+            onClick={() => onFilterChange('NEEDS_REVIEW')}
           >
-            All ({invoices.length})
+            Needs review <span>{needsReviewCount}</span>
           </button>
           <button
-            onClick={() => setFilter('NEEDS_REVIEW')}
-            className={`py-1 rounded font-medium transition flex items-center justify-center gap-1 ${
-              filter === 'NEEDS_REVIEW'
-                ? 'bg-amber-950/60 text-amber-300 border border-amber-800/60'
-                : 'text-slate-400 hover:text-amber-400'
-            }`}
+            role="tab"
+            aria-selected={filter === 'APPROVED'}
+            onClick={() => onFilterChange('APPROVED')}
           >
-            Review ({needsReviewCount})
+            Passed <span>{approvedCount}</span>
           </button>
           <button
-            onClick={() => setFilter('APPROVED')}
-            className={`py-1 rounded font-medium transition ${
-              filter === 'APPROVED'
-                ? 'bg-emerald-950/60 text-emerald-300 border border-emerald-800/60'
-                : 'text-slate-400 hover:text-emerald-400'
-            }`}
+            role="tab"
+            aria-selected={filter === 'ALL'}
+            onClick={() => onFilterChange('ALL')}
           >
-            Passed ({approvedCount})
+            All <span>{invoices.length}</span>
           </button>
         </div>
+      </header>
+
+      {/* Stat Strip */}
+      <div className="inbox-stat">
+        <span>
+          <b>{stpRate.toFixed(1)}%</b> processed without review
+        </span>
       </div>
 
-      {/* Invoice List */}
-      <div className="flex-1 overflow-y-auto divide-y divide-slate-800/60">
+      {/* Rows */}
+      <ul className="list" id="list" role="listbox" aria-label="Documents">
         {isLoading && invoices.length === 0 ? (
-          <div className="p-8 text-center text-xs text-slate-500 font-mono">
-            Loading queue...
-          </div>
+          <li className="empty">
+            <strong>Loading documents...</strong>
+            Fetching records from pipeline.
+          </li>
         ) : filtered.length === 0 ? (
-          <div className="p-8 text-center text-xs text-slate-500">
-            No matching documents found.
-          </div>
+          <li className="empty">
+            <strong>No matching documents</strong>
+            Try searching for a different vendor or invoice number.
+          </li>
         ) : (
           filtered.map((inv) => {
             const isSelected = inv.id === selectedId;
 
             return (
-              <div
+              <li
                 key={inv.id}
+                className="row"
+                role="option"
+                tabIndex={0}
+                aria-selected={isSelected}
                 onClick={() => onSelect(inv.id)}
-                className={`p-3 cursor-pointer transition text-left relative ${
-                  isSelected
-                    ? 'bg-indigo-950/30 border-l-2 border-indigo-500'
-                    : 'hover:bg-slate-800/40 border-l-2 border-transparent'
-                }`}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelect(inv.id);
+                  }
+                }}
               >
-                <div className="flex items-start justify-between gap-2 mb-1">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="shrink-0">{getDocIcon(inv.source_type)}</span>
-                    <span
-                      className={`text-xs font-medium truncate ${
-                        isSelected ? 'text-indigo-200 font-semibold' : 'text-slate-200'
-                      }`}
-                      title={inv.vendor_name}
-                    >
-                      {inv.vendor_name || 'Unknown Vendor'}
-                    </span>
-                  </div>
-                  <span className="text-xs font-mono font-semibold text-slate-100 shrink-0">
-                    {formatAmount(inv.total, inv.currency)}
-                  </span>
-                </div>
-
-                <div className="flex items-center justify-between text-[11px] text-slate-400">
-                  <span className="font-mono text-slate-400 truncate max-w-[130px]">
-                    #{inv.invoice_number || 'UNKNOWN'}
-                  </span>
-                  <span>{inv.invoice_date || '—'}</span>
-                </div>
-
-                {/* Status indicator row */}
-                <div className="mt-1.5 flex items-center justify-between text-[10px]">
+                <span
+                  className="vendor-mark"
+                  style={{ ['--h' as any]: getHue(inv.vendor_name) }}
+                  aria-hidden="true"
+                >
+                  {getInitials(inv.vendor_name)}
+                </span>
+                <span className="row-vendor" title={inv.vendor_name}>
+                  {inv.vendor_name || 'Unknown Vendor'}
+                </span>
+                <span className="row-amt">{formatMoney(inv.total, inv.currency)}</span>
+                <span className="row-ref">#{inv.invoice_number || 'UNKNOWN'}</span>
+                <span className="row-date">{inv.invoice_date || '—'}</span>
+                <span className="row-meta">
                   {inv.needs_review ? (
-                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/20 font-medium">
-                      <AlertTriangle className="w-2.5 h-2.5" />
-                      {inv.issues_count} {inv.issues_count === 1 ? 'issue' : 'issues'}
+                    <span className="badge warn">
+                      {inv.issues_count > 1 ? `${inv.issues_count} actions needed` : 'Action required'}
                     </span>
+                  ) : inv.human_reviewed ? (
+                    <span className="badge ok">Approved</span>
                   ) : (
-                    <span className="inline-flex items-center gap-1 text-emerald-400 font-medium">
-                      <CheckCircle className="w-2.5 h-2.5" />
-                      {inv.human_reviewed ? 'Human Verified' : 'STP Verified'}
-                    </span>
+                    <span className="badge neutral">Passed checks</span>
                   )}
-                  <span className="text-[10px] text-slate-500 font-mono uppercase">
-                    {inv.source_type}
-                  </span>
-                </div>
-              </div>
+                </span>
+              </li>
             );
           })
         )}
-      </div>
-    </aside>
+      </ul>
+    </section>
   );
 };
-
