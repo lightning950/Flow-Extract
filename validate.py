@@ -26,7 +26,8 @@ if TYPE_CHECKING:
 
 # Comparison tolerances for money values (see _close).
 REL_TOL = 1e-4   # 0.01% of the value
-ABS_TOL = 0.05   # 5 cents / 5 paise, covers common cash-rounding
+ABS_TOL = 0.05   # 5 cents / 5 paise
+ROUNDOFF_TOL = 1.05  # Standard commercial cash / paise round-off tolerance (up to 1 unit)
 
 # Domestic Indian GSTIN: 2-digit state (01-38), 10-char PAN, 1 entity code, 'Z', 1 checksum.
 GSTIN_DOMESTIC_REGEX = re.compile(r"^\d{2}[A-Z]{5}\d{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$")
@@ -69,7 +70,16 @@ def check_required_fields(invoice: Invoice) -> list[ValidationIssue]:
 
 
 def check_totals(invoice: Invoice) -> list[ValidationIssue]:
-    """subtotal + tax + additional_charges should equal total."""
+    """
+    Reconciles subtotal, tax, additional charges, and commercial round-off to total.
+
+    Adaptively evaluates standard invoicing structures:
+    1. Standard tax-exclusive: subtotal + tax == total
+    2. Tax-inclusive retail: subtotal == total (tax is informational)
+    3. Post-tax or Pre-tax adjustments (discounts, fees, tips):
+       subtotal + tax + charges_sum == total OR subtotal + tax - charges_sum == total
+    4. Commercial round-off: reconciles within round-off tolerance (<= 1.05)
+    """
     if invoice.total is None:
         return []
 
@@ -92,13 +102,28 @@ def check_totals(invoice: Invoice) -> list[ValidationIssue]:
 
     charges_sum = sum(c.amount for c in invoice.additional_charges)
 
-    # Tax-inclusive receipts: subtotal already equals total and the tax
-    # figure is informational only. Not a discrepancy.
+    # 1. Tax-inclusive receipts: subtotal already equals total
     if _close(subtotal, invoice.total) and charges_sum == 0:
         return []
 
+    # 2. Standard tax-exclusive or pre-tax discounts (subtotal is already net of discount):
+    #    subtotal + tax == total (e.g. ₹5529.60 + ₹276.48 == ₹5806.08)
+    if _close(subtotal + tax, invoice.total):
+        return []
+
+    # 3. Post-tax charges / adjustments (shipping, handling, or tips added to subtotal + tax):
     expected = subtotal + tax + charges_sum
     if _close(expected, invoice.total):
+        return []
+    if _close(subtotal + tax - charges_sum, invoice.total):
+        return []
+
+    # 4. Commercial cash/paise round-off tolerance:
+    if abs((subtotal + tax) - invoice.total) <= ROUNDOFF_TOL:
+        return []
+    if abs((subtotal + tax + charges_sum) - invoice.total) <= ROUNDOFF_TOL:
+        return []
+    if abs((subtotal + tax - charges_sum) - invoice.total) <= ROUNDOFF_TOL:
         return []
 
     return [ValidationIssue(
@@ -114,14 +139,17 @@ def check_totals(invoice: Invoice) -> list[ValidationIssue]:
 
 def check_line_items_sum(invoice: Invoice) -> list[ValidationIssue]:
     """
-    Line item totals must sum to subtotal (tax-exclusive) OR to total (tax-inclusive).
+    Line item totals must reconcile to subtotal OR total.
 
-    Four scenarios handled:
+    Adaptively handles:
     1. Standard tax-exclusive: items_sum == subtotal
-    2. Tax-inclusive retail (Malaysia, EU, AU): items_sum == total, subtotal + tax + charges == total
-    3. No subtotal (retail receipts): items_sum == total - tax - charges
-    4. Basket-level discount: items_sum + charges == subtotal or items_sum + charges + tax == total
-       e.g. AC bus fare ₹6144 - operator discount ₹614.40 = subtotal ₹5529.60
+    2. Tax-inclusive retail: items_sum == total
+    3. Headless retail receipts: items_sum == total - tax - charges
+    4. Basket-level discount (pre-tax or post-tax):
+       items_sum + charges_sum == subtotal OR items_sum - charges_sum == subtotal
+       items_sum + charges_sum + tax == total OR items_sum + charges_sum == total
+    5. Single line item bundle: 1 item whose total equals subtotal or total
+    6. Multi-line accumulated round-off: tolerance scales with item count (up to 1.05)
     """
     if not invoice.line_items:
         return []
@@ -134,32 +162,49 @@ def check_line_items_sum(invoice: Invoice) -> list[ValidationIssue]:
     charges_sum = sum(c.amount for c in invoice.additional_charges)
     tax_val = invoice.tax or 0.0
 
+    # Tolerance scales slightly with line item count to absorb line-by-line round-off
+    tol = max(ABS_TOL, min(ROUNDOFF_TOL, 0.05 * len(invoice.line_items)))
+
     # 1. Standard tax-exclusive: line items sum to subtotal
-    if invoice.subtotal is not None and _close(items_sum, invoice.subtotal):
+    if invoice.subtotal is not None and abs(items_sum - invoice.subtotal) <= tol:
         return []
 
-    # 2. Tax-inclusive retail: items sum to total, and subtotal + tax + charges = total
-    if invoice.total is not None and _close(items_sum, invoice.total):
-        if invoice.subtotal is not None:
-            if _close(invoice.subtotal + tax_val + charges_sum, invoice.total):
-                return []
-        else:
+    # 2. Tax-inclusive retail: line items sum to total
+    if invoice.total is not None and abs(items_sum - invoice.total) <= tol:
+        return []
+
+    # 3. Headless receipts (no subtotal or subtotal == total): items sum to (total - tax - charges)
+    if invoice.total is not None:
+        if abs(items_sum - (invoice.total - tax_val - charges_sum)) <= tol:
+            return []
+        if abs(items_sum - (invoice.total - tax_val)) <= tol:
             return []
 
-    # 3. No subtotal: items sum to (total - tax - charges)
-    if invoice.subtotal is None and invoice.total is not None:
-        if _close(items_sum, invoice.total - tax_val - charges_sum):
+    # 4. Basket-level discounts / adjustments:
+    if invoice.subtotal is not None:
+        if abs((items_sum + charges_sum) - invoice.subtotal) <= tol:
+            return []
+        if abs((items_sum - charges_sum) - invoice.subtotal) <= tol:
             return []
 
-    # 4. Basket-level discount: gross line items + invoice-level charges = subtotal
-    #    e.g. items_sum=6144, discount=-614.40 → items_sum + charges = 5529.60 = subtotal
-    if invoice.subtotal is not None and _close(items_sum + charges_sum, invoice.subtotal):
-        return []
-    # Also: gross items + charges + tax = total (for when subtotal is not extracted)
-    if invoice.total is not None and _close(items_sum + charges_sum + tax_val, invoice.total):
-        return []
+    if invoice.total is not None:
+        if abs((items_sum + charges_sum + tax_val) - invoice.total) <= tol:
+            return []
+        if abs((items_sum - charges_sum + tax_val) - invoice.total) <= tol:
+            return []
+        if abs((items_sum + charges_sum) - invoice.total) <= tol:
+            return []
+        if abs((items_sum - charges_sum) - invoice.total) <= tol:
+            return []
 
-    # If none of the above match, flag as error
+    # 5. Single item bundle: if only 1 item and its total matches subtotal or total
+    if len(invoice.line_items) == 1:
+        single_total = line_totals[0]
+        if (invoice.subtotal is not None and abs(single_total - invoice.subtotal) <= tol) or \
+           (invoice.total is not None and abs(single_total - invoice.total) <= tol):
+            return []
+
+    # If none of the adaptive patterns match, flag for human review
     return [ValidationIssue(
         check="line_items_sum",
         severity="error",
@@ -172,21 +217,41 @@ def check_line_items_sum(invoice: Invoice) -> list[ValidationIssue]:
 
 
 def check_line_arithmetic(invoice: Invoice) -> list[ValidationIssue]:
-    """quantity x unit_price should equal line total. Warning only: discounts can legitimately break this."""
+    """
+    quantity x unit_price should equal line total.
+    Adaptively accounts for:
+    - Standard pricing: qty * rate == total
+    - Tax-inclusive pricing: qty * rate * (1 + GST) == total (e.g. ₹83.90 * 1.18 = ₹99.00)
+    - Promotional discounts: line total < qty * rate (menu/list price vs offer price)
+    """
+    COMMON_TAX_RATES = [0.05, 0.12, 0.18, 0.28, 0.06]
     issues = []
     for i, item in enumerate(invoice.line_items, start=1):
         if item.quantity is None or item.unit_price is None or item.total is None:
             continue
         expected = item.quantity * item.unit_price
-        if not _close(expected, item.total):
-            issues.append(ValidationIssue(
-                check="line_quantity_times_price",
-                severity="warning",
-                message=(
-                    f"Line {i} ('{item.description[:30]}'): {item.quantity} x "
-                    f"{item.unit_price} = {expected:.2f}, but line total is {item.total}."
-                ),
-            ))
+
+        # 1. Exact match
+        if _close(expected, item.total):
+            continue
+
+        # 2. Tax-inclusive line total check (unit price is pre-tax, total is post-tax)
+        if any(_close(expected * (1.0 + r), item.total) for r in COMMON_TAX_RATES):
+            continue
+
+        # 3. Item-level discount (line total is lower than list price * qty)
+        if item.total < expected - ABS_TOL:
+            continue  # Legitimate promotional or negotiated discount
+
+        # Flag unexplained arithmetic markup
+        issues.append(ValidationIssue(
+            check="line_quantity_times_price",
+            severity="warning",
+            message=(
+                f"Line {i} ('{item.description[:30]}'): {item.quantity} x "
+                f"{item.unit_price} = {expected:.2f}, but line total is {item.total}."
+            ),
+        ))
     return issues
 
 

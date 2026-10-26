@@ -1,0 +1,290 @@
+"""
+server.py - FlowExtract Production FastAPI Backend
+
+Exposes REST APIs for:
+- Real-time document queue with 1-click loading
+- Plain-English issue explanations (zero python syntax)
+- High-res PyMuPDF PDF page streaming
+- One-click batch accounting export (ZIP with summary + itemized lines)
+- Human-in-the-loop audit and correction persistence
+"""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+from typing import Any, Optional
+
+import pymupdf as fitz
+from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel
+
+from api.explainers import humanize_confidence_warning, humanize_issue
+from extract import ExtractionResult, Invoice
+from ingest import parse_eml_text
+from validate import validate_invoice
+from ui_logic import (
+    OUTPUT_DIR,
+    SAMPLES_DIR,
+    compute_kpis,
+    find_sample_file,
+    generate_export_zip,
+    load_results,
+    save_correction,
+)
+
+app = FastAPI(
+    title="FlowExtract API",
+    description="Intelligent AP Extraction & Deterministic Statutory Compliance Engine",
+    version="2.0.0",
+)
+
+# Enable CORS for Vite / React local frontend
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://localhost:3000", "http://127.0.0.1:5173", "*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/api/health")
+def health_check():
+    return {"status": "ok", "service": "FlowExtract API"}
+
+
+@app.get("/api/metrics")
+def get_metrics():
+    """Returns top executive KPI statistics across all processed documents."""
+    results = load_results()
+    return compute_kpis(results)
+
+
+@app.get("/api/invoices")
+def list_invoices(
+    filter_status: Optional[str] = None,
+    search: Optional[str] = None,
+):
+    """
+    Returns high-density queue items for the left pane master document list.
+    Enables 1-click document selection without dropdown menus.
+    """
+    results = load_results()
+    items = []
+
+    for src_path, json_path, res in results:
+        inv = res.invoice
+        status = "needs_review" if res.needs_review else ("human_reviewed" if res.human_reviewed else "auto_approved")
+
+        if filter_status and isinstance(filter_status, str):
+            if filter_status.lower() == "needs_review" and not res.needs_review:
+                continue
+            if filter_status.lower() == "approved" and res.needs_review:
+                continue
+
+        if search and isinstance(search, str):
+            q = search.lower().strip()
+            v_match = (inv.vendor_name or "").lower()
+            n_match = (inv.invoice_number or "").lower()
+            if q not in v_match and q not in n_match and q not in json_path.stem.lower():
+                continue
+
+        source_type = src_path.suffix.lower().replace(".", "") if src_path else "unknown"
+
+        items.append({
+            "id": json_path.stem,
+            "vendor_name": inv.vendor_name or "Unknown Vendor",
+            "invoice_number": inv.invoice_number or "—",
+            "invoice_date": inv.invoice_date or "—",
+            "currency": (inv.currency or "INR").upper(),
+            "total": inv.total or 0.0,
+            "status": status,
+            "needs_review": res.needs_review,
+            "human_reviewed": res.human_reviewed,
+            "issues_count": len(res.validation_issues),
+            "source_type": source_type,
+        })
+
+    return items
+
+
+@app.get("/api/invoices/{invoice_id}")
+def get_invoice_detail(invoice_id: str):
+    """
+    Returns full invoice data, rendered page counts, and translated
+    plain-English humanized issue cards.
+    """
+    json_path = OUTPUT_DIR / f"{invoice_id}.json"
+    if not json_path.exists():
+        raise HTTPException(status_code=404, detail="Invoice record not found")
+
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    res = ExtractionResult(**data)
+    inv = res.invoice
+    src_path = find_sample_file(invoice_id)
+
+    # Dynamic re-validation if not human-reviewed
+    if not res.human_reviewed:
+        fresh_issues = validate_invoice(inv)
+        fresh_needs_review = any(i.severity == "error" for i in fresh_issues)
+        if fresh_needs_review != res.needs_review or len(fresh_issues) != len(res.validation_issues):
+            res.validation_issues = fresh_issues
+            res.needs_review = fresh_needs_review
+            try:
+                json_path.write_text(res.model_dump_json(indent=2), encoding="utf-8")
+            except Exception:
+                pass
+
+    # 1. Translate validation issues into plain-English human guidance
+    humanized_issues = [humanize_issue(issue, inv) for issue in res.validation_issues]
+
+    # 2. Translate low-confidence warnings
+    confidence_notes = [
+        humanize_confidence_warning(fc)
+        for fc in res.field_confidences
+        if fc.confidence == "low"
+    ]
+
+    # 3. Detect document preview metadata
+    source_type = "unknown"
+    pages_count = 0
+    email_text = None
+
+    if src_path:
+        ext = src_path.suffix.lower()
+        if ext == ".pdf":
+            source_type = "pdf"
+            try:
+                doc = fitz.open(src_path)
+                pages_count = len(doc)
+                doc.close()
+            except Exception:
+                pages_count = 1
+        elif ext == ".eml":
+            source_type = "eml"
+            try:
+                email_text = parse_eml_text(src_path)
+            except Exception as e:
+                email_text = f"Error reading email: {e}"
+        else:
+            source_type = "image"
+            pages_count = 1
+
+    return {
+        "id": invoice_id,
+        "source_file": src_path.name if src_path else None,
+        "source_type": source_type,
+        "pages_count": pages_count,
+        "email_text": email_text,
+        "invoice": inv.model_dump(),
+        "needs_review": res.needs_review,
+        "human_reviewed": res.human_reviewed,
+        "model_used": res.model_used,
+        "validation_issues": [i.model_dump() for i in res.validation_issues],
+        "humanized_issues": humanized_issues,
+        "confidence_notes": confidence_notes,
+    }
+
+
+@app.post("/api/invoices/{invoice_id}")
+def update_invoice(invoice_id: str, payload: dict[str, Any]):
+    """
+    Persists reviewer corrections, re-validates with deterministic rules,
+    and returns the freshly audited record.
+    """
+    json_path = OUTPUT_DIR / f"{invoice_id}.json"
+    if not json_path.exists():
+        raise HTTPException(status_code=404, detail="Invoice record not found")
+
+    force_approve = payload.pop("__approve", False)
+
+    current_data = json.loads(json_path.read_text(encoding="utf-8"))
+    result = ExtractionResult(**current_data)
+
+    # Reconstruct updated Invoice
+    updated_inv = Invoice(**payload)
+    result.invoice = updated_inv
+
+    saved_result = save_correction(json_path, result)
+    if force_approve:
+        saved_result.needs_review = False
+        saved_result.human_reviewed = True
+        json_path.write_text(saved_result.model_dump_json(indent=2), encoding="utf-8")
+
+    humanized_issues = [humanize_issue(i, saved_result.invoice) for i in saved_result.validation_issues]
+
+    return {
+        "status": "success",
+        "needs_review": saved_result.needs_review,
+        "human_reviewed": saved_result.human_reviewed,
+        "invoice": saved_result.invoice.model_dump(),
+        "humanized_issues": humanized_issues,
+    }
+
+
+@app.get("/api/invoices/{invoice_id}/preview")
+def get_invoice_preview(
+    invoice_id: str,
+    page: int = Query(0, ge=0, description="Page index (0-based) for multi-page PDFs"),
+):
+    """
+    Renders high-res PDF pages on-the-fly or streams raw image files.
+    """
+    src_path = find_sample_file(invoice_id)
+    if not src_path or not src_path.exists():
+        raise HTTPException(status_code=404, detail="Source document not found on disk")
+
+    ext = src_path.suffix.lower()
+
+    if ext == ".pdf":
+        try:
+            doc = fitz.open(src_path)
+            if page >= len(doc):
+                doc.close()
+                raise HTTPException(status_code=400, detail="Page index out of bounds")
+
+            pdf_page = doc[page]
+            pix = pdf_page.get_pixmap(matrix=fitz.Matrix(150 / 72, 150 / 72))
+            png_bytes = pix.tobytes("png")
+            doc.close()
+            return Response(content=png_bytes, media_type="image/png")
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to render PDF page: {e}")
+
+    elif ext in {".png", ".jpg", ".jpeg", ".webp"}:
+        media_type = "image/png" if ext == ".png" else "image/jpeg"
+        return FileResponse(src_path, media_type=media_type)
+
+    else:
+        raise HTTPException(status_code=400, detail="Preview not available as image for this document type")
+
+
+@app.get("/api/export")
+def download_export():
+    """Generates and streams the 2-sheet batch accounting ZIP export."""
+    results = load_results()
+    if not results:
+        raise HTTPException(status_code=400, detail="No extracted records to export")
+
+    zip_bytes = generate_export_zip(results)
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="invoices_batch_export.zip"'},
+    )
+
+
+# Mount pre-built React frontend if present
+FRONTEND_DIST = Path(__file__).parent / "frontend" / "dist"
+if FRONTEND_DIST.exists():
+    from fastapi.staticfiles import StaticFiles
+    app.mount("/", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="static")
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("server:app", host="127.0.0.1", port=8000, reload=True)

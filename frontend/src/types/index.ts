@@ -1,0 +1,74 @@
+export interface LineItem {
+  description: string;
+  quantity?: number | null;
+  unit_price?: number | null;
+  total?: number | null;
+  grouped_with?: string | null;
+}
+
+export interface HumanizedIssue {
+  category: string;
+  field: string;
+  title: string;
+  what_is_wrong: string;
+  action_needed: string;
+  severity: 'CRITICAL' | 'WARNING';
+  raw_code: string;
+}
+
+export interface InvoiceData {
+  vendor_name?: string | null;
+  invoice_date?: string | null;
+  invoice_number?: string | null;
+  currency?: string | null;
+  pricing_structure?: string | null;
+  document_type?: string | null;
+  subtotal?: number | null;
+  tax?: number | null;
+  total?: number | null;
+  vendor_gstin?: string | null;
+  customer_gstin?: string | null;
+  cgst?: number | null;
+  sgst?: number | null;
+  igst?: number | null;
+  line_items: LineItem[];
+}
+
+export interface InvoiceSummaryItem {
+  id: string;
+  vendor_name: string;
+  invoice_number: string;
+  invoice_date: string;
+  currency: string;
+  total: number | null;
+  status: string;
+  needs_review: boolean;
+  human_reviewed: boolean;
+  issues_count: number;
+  source_type: string;
+}
+
+export interface KPIs {
+  total_docs: number;
+  needs_review: number;
+  auto_approved: number;
+  stp_rate: number;
+  total_spend_inr: number;
+  total_spend_usd: number;
+}
+
+export interface InvoiceDetailResponse {
+  id: string;
+  source_file: string | null;
+  source_type: string;
+  pages_count: number;
+  email_text: string | null;
+  invoice: InvoiceData;
+  needs_review: boolean;
+  human_reviewed: boolean;
+  model_used?: string | null;
+  validation_issues: any[];
+  humanized_issues: HumanizedIssue[];
+  confidence_notes: any[];
+}
+

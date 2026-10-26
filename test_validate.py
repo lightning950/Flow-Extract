@@ -1,6 +1,6 @@
 """Quick self-checks for validate.py. Run: python test_validate.py"""
 from datetime import date, timedelta
-from extract import Invoice, LineItem
+from extract import AdditionalCharge, Invoice, LineItem
 from validate import validate_invoice
 
 def names(issues):
@@ -144,4 +144,21 @@ diff_inv = Invoice(
 )
 assert "duplicate_invoice" not in names(validate_invoice(diff_inv, existing_invoices=existing))
 
-print("All validation checks (including GST, line item sum, date/currency sanity, duplicates) behaved as expected.")
+# 14. Pre-tax discount / basket discount (e.g. redBus ticket)
+# Bus Fare 6144.00 - Discount 614.40 = Subtotal 5529.60 + Tax 276.48 = Total 5806.08
+inv_pretax_discount = Invoice(
+    vendor_name="MAKEMYTRIP (INDIA) PRIVATE LIMITED",
+    invoice_number="RGA26-A000102596",
+    invoice_date="2026-05-31",
+    currency="INR",
+    line_items=[LineItem(description="Bus Fare", total=6144.0)],
+    additional_charges=[AdditionalCharge(label="Operator discount", amount=-614.40)],
+    subtotal=5529.60,
+    cgst=138.24,
+    sgst=138.24,
+    tax=276.48,
+    total=5806.08,
+)
+assert len(validate_invoice(inv_pretax_discount)) == 0, f"Expected 0 issues for pre-tax discount, got {validate_invoice(inv_pretax_discount)}"
+
+print("All validation checks (including GST, line item sum, date/currency sanity, duplicates, pre-tax discounts) behaved as expected.")

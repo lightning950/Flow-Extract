@@ -1,14 +1,18 @@
 """
 Non-UI logic for the review app: matching each sample to its output JSON,
-loading all results, and saving a human correction back to disk.
-Kept separate from app.py so it can be tested without launching Streamlit.
+loading all results, KPI metric aggregation, batch export generation,
+and saving a human correction back to disk.
 """
 
 from __future__ import annotations
 
+import io
 import json
+import zipfile
 from pathlib import Path
+from typing import Any
 
+import pandas as pd
 from extract import ExtractionResult
 from validate import validate_invoice
 
@@ -21,8 +25,7 @@ EMAIL_EXTENSIONS = {".eml"}
 
 
 def find_sample_file(stem: str) -> Path | None:
-    """An output JSON is named '<stem>.json'. Find the matching source
-    file by stem, regardless of which extension it originally had."""
+    """Find the matching source file by stem, regardless of extension."""
     for ext in IMAGE_EXTENSIONS | PDF_EXTENSIONS | EMAIL_EXTENSIONS:
         candidate = SAMPLES_DIR / f"{stem}{ext}"
         if candidate.exists():
@@ -31,30 +34,133 @@ def find_sample_file(stem: str) -> Path | None:
 
 
 def load_results() -> list[tuple[Path | None, Path, ExtractionResult]]:
-    """Load every output JSON, paired with its source file. A result with
-    no matching source (file renamed/deleted) still loads, with
-    source_path=None, rather than being silently dropped."""
+    """Load every output JSON, paired with its source file."""
     results = []
+    if not OUTPUT_DIR.exists():
+        return []
     for json_path in sorted(OUTPUT_DIR.glob("*.json")):
-        data = json.loads(json_path.read_text())
-        result = ExtractionResult(**data)
-        source_path = find_sample_file(json_path.stem)
-        results.append((source_path, json_path, result))
+        try:
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+            result = ExtractionResult(**data)
+            # Dynamic re-validation: keep unreviewed files synchronized with engine rules
+            if not result.human_reviewed:
+                fresh_issues = validate_invoice(result.invoice)
+                fresh_needs_review = any(i.severity == "error" for i in fresh_issues)
+                if fresh_needs_review != result.needs_review or len(fresh_issues) != len(result.validation_issues):
+                    result.validation_issues = fresh_issues
+                    result.needs_review = fresh_needs_review
+                    try:
+                        json_path.write_text(result.model_dump_json(indent=2), encoding="utf-8")
+                    except Exception:
+                        pass
+            source_path = find_sample_file(json_path.stem)
+            results.append((source_path, json_path, result))
+        except Exception as e:
+            print(f"Error loading {json_path.name}: {e}")
     return results
+
+
+def compute_kpis(results: list[tuple[Path | None, Path, ExtractionResult]]) -> dict[str, Any]:
+    """Calculate executive metrics across all processed invoices."""
+    total_docs = len(results)
+    if total_docs == 0:
+        return {
+            "total_docs": 0,
+            "needs_review": 0,
+            "auto_approved": 0,
+            "stp_rate": 0.0,
+            "total_spend_inr": 0.0,
+            "total_spend_usd": 0.0,
+        }
+
+    needs_review = sum(1 for _, _, r in results if r.needs_review)
+    auto_approved = total_docs - needs_review
+    stp_rate = (auto_approved / total_docs) * 100
+
+    spend_inr = 0.0
+    spend_usd = 0.0
+    for _, _, r in results:
+        tot = r.invoice.total or 0.0
+        curr = (r.invoice.currency or "INR").upper()
+        if curr == "USD":
+            spend_usd += tot
+        else:
+            spend_inr += tot
+
+    return {
+        "total_docs": total_docs,
+        "needs_review": needs_review,
+        "auto_approved": auto_approved,
+        "stp_rate": round(stp_rate, 1),
+        "total_spend_inr": spend_inr,
+        "total_spend_usd": spend_usd,
+    }
+
+
+def generate_export_zip(results: list[tuple[Path | None, Path, ExtractionResult]]) -> bytes:
+    """
+    Generate an in-memory ZIP package containing:
+    1. invoices_summary.csv - 1 row per invoice with status and totals
+    2. line_items_detail.csv - 1 row per extracted item with pricing
+    """
+    inv_rows = []
+    item_rows = []
+
+    for src_path, json_path, res in results:
+        inv = res.invoice
+        status = "Needs Review" if res.needs_review else ("Human Corrected" if res.human_reviewed else "Auto-Approved")
+        inv_rows.append({
+            "File Name": json_path.stem,
+            "Source Type": src_path.suffix.lower().replace(".", "") if src_path else "unknown",
+            "Vendor": inv.vendor_name,
+            "Invoice Number": inv.invoice_number,
+            "Date": inv.invoice_date,
+            "Currency": inv.currency,
+            "Document Type": inv.document_type,
+            "Vendor GSTIN": inv.vendor_gstin,
+            "Subtotal": inv.subtotal,
+            "CGST": inv.cgst,
+            "SGST": inv.sgst,
+            "IGST": inv.igst,
+            "Tax Total": inv.tax,
+            "Total Amount": inv.total,
+            "Validation Status": status,
+            "Issues Count": len(res.validation_issues),
+            "Model Used": res.model_used,
+        })
+
+        for idx, item in enumerate(inv.line_items, 1):
+            item_rows.append({
+                "File Name": json_path.stem,
+                "Invoice Number": inv.invoice_number,
+                "Vendor": inv.vendor_name,
+                "Line Item #": idx,
+                "Description": item.description,
+                "Quantity": item.quantity,
+                "Unit Price": item.unit_price,
+                "Item Total": item.total,
+                "Grouped With": item.grouped_with,
+            })
+
+    df_inv = pd.DataFrame(inv_rows)
+    df_items = pd.DataFrame(item_rows)
+
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("invoices_summary.csv", df_inv.to_csv(index=False, encoding="utf-8"))
+        zf.writestr("line_items_detail.csv", df_items.to_csv(index=False, encoding="utf-8"))
+
+    return zip_buffer.getvalue()
+
 
 def save_correction(json_path: Path, corrected_result: ExtractionResult) -> ExtractionResult:
     """
-    Persist a human-edited ExtractionResult. Re-runs validation on the
-    corrected data (the human might introduce a new typo), and marks the
-    file as human-reviewed. needs_review becomes true only if the
-    corrected data still fails a hard arithmetic check — a human
-    confirming a field clears the old low-confidence flag, but doesn't
-    get to silently override arithmetic that still doesn't add up.
+    Persist a human-edited ExtractionResult and re-run deterministic validation.
     """
     corrected_result.validation_issues = validate_invoice(corrected_result.invoice)
     corrected_result.human_reviewed = True
     corrected_result.needs_review = any(
         i.severity == "error" for i in corrected_result.validation_issues
     )
-    json_path.write_text(corrected_result.model_dump_json(indent=2))
+    json_path.write_text(corrected_result.model_dump_json(indent=2), encoding="utf-8")
     return corrected_result

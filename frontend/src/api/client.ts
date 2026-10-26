@@ -1,0 +1,51 @@
+import axios from 'axios';
+import type { KPIs, InvoiceSummaryItem, InvoiceDetailResponse, InvoiceData } from '../types';
+
+const api = axios.create({
+  baseURL: '/api',
+  timeout: 15000,
+});
+
+export const fetchMetrics = async (): Promise<KPIs> => {
+  const { data } = await api.get<KPIs>('/metrics');
+  return data;
+};
+
+export const fetchInvoices = async (filterStatus?: string, search?: string): Promise<InvoiceSummaryItem[]> => {
+  const params: Record<string, string> = {};
+  if (filterStatus && filterStatus !== 'ALL') {
+    params.filter_status = filterStatus.toLowerCase();
+  }
+  if (search && search.trim()) {
+    params.search = search.trim();
+  }
+  const { data } = await api.get<InvoiceSummaryItem[]>('/invoices', { params });
+  return data;
+};
+
+export const fetchInvoiceDetail = async (id: string): Promise<InvoiceDetailResponse> => {
+  const { data } = await api.get<InvoiceDetailResponse>(`/invoices/${id}`);
+  return data;
+};
+
+export const saveInvoiceCorrection = async (
+  id: string,
+  invoiceData: InvoiceData,
+  approve?: boolean
+): Promise<{ status: string; needs_review: boolean; human_reviewed: boolean; invoice: InvoiceData; humanized_issues: any[] }> => {
+  const payload = {
+    ...invoiceData,
+    ...(approve ? { __approve: true } : {}),
+  };
+  const { data } = await api.post(`/invoices/${id}`, payload);
+  return data;
+};
+
+export const getPreviewUrl = (id: string, page = 0): string => {
+  return `/api/invoices/${id}/preview?page=${page}&t=${Date.now()}`;
+};
+
+export const getExportUrl = (): string => {
+  return '/api/export';
+};
+
