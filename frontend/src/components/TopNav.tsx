@@ -165,11 +165,6 @@ export const TopNav: React.FC<TopNavProps> = ({
             </svg>
           )}
         </button>
-
-        {/* Reviewer Monogram */}
-        <div className="nav-user" title="Aditya K. • Reviewer">
-          <span className="avatar">AK</span>
-        </div>
       </div>
     </header>
   );

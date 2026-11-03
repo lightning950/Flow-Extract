@@ -10,10 +10,12 @@ interface ViewerProps {
 export const Viewer: React.FC<ViewerProps> = ({ invoice, isLoading }) => {
   const [page, setPage] = useState(0); // 0-based index
   const [zoom, setZoom] = useState(100);
+  const [rotation, setRotation] = useState(0); // 0, 90, 180, 270
 
   useEffect(() => {
     setPage(0);
     setZoom(100);
+    setRotation(0);
   }, [invoice?.id]);
 
   if (isLoading) {
@@ -40,6 +42,10 @@ export const Viewer: React.FC<ViewerProps> = ({ invoice, isLoading }) => {
   const previewUrl = getPreviewUrl(invoice.id, page);
   const totalPages = invoice.pages_count || 1;
 
+  const handleRotate = () => {
+    setRotation((r) => (r + 90) % 360);
+  };
+
   return (
     <div className="viewer" aria-label="Source document">
       {/* Top File Chip Bar */}
@@ -62,24 +68,49 @@ export const Viewer: React.FC<ViewerProps> = ({ invoice, isLoading }) => {
           </span>
         </span>
 
-        <a
-          href={previewUrl}
-          target="_blank"
-          rel="noreferrer"
-          className="btn btn-ghost btn-sm"
-        >
-          Open original
-          <svg viewBox="0 0 16 16" aria-hidden="true">
-            <path
-              d="M9 3h4v4M13 3L7.5 8.5M11 9.5V13H3V5h3.5"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.4"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-        </a>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+          {/* Rotate Document Button */}
+          {!isEmail && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={handleRotate}
+              title="Rotate document 90°"
+              aria-label="Rotate document 90°"
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path
+                  d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9L14 2.5v4h-4l1.8-1.8A4 4 0 1 0 12 8"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.3"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              <span>Rotate</span>
+            </button>
+          )}
+
+          <a
+            href={previewUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="btn btn-ghost btn-sm"
+          >
+            <span>Open original</span>
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path
+                d="M9 3h4v4M13 3L7.5 8.5M11 9.5V13H3V5h3.5"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </a>
+        </div>
       </div>
 
       {/* Canvas Area */}
@@ -106,7 +137,9 @@ export const Viewer: React.FC<ViewerProps> = ({ invoice, isLoading }) => {
               style={{
                 width: `${zoom}%`,
                 margin: '0 auto',
-                transition: 'width 0.12s ease',
+                transform: rotation ? `rotate(${rotation}deg)` : undefined,
+                transformOrigin: 'center center',
+                transition: 'width 0.12s ease, transform 0.15s ease',
               }}
             >
               <img

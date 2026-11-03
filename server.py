@@ -249,7 +249,7 @@ def get_invoice_preview(
                 raise HTTPException(status_code=400, detail="Page index out of bounds")
 
             pdf_page = doc[page]
-            pix = pdf_page.get_pixmap(matrix=fitz.Matrix(150 / 72, 150 / 72))
+            pix = pdf_page.get_pixmap(matrix=fitz.Matrix(200 / 72, 200 / 72))
             png_bytes = pix.tobytes("png")
             doc.close()
             return Response(content=png_bytes, media_type="image/png")
