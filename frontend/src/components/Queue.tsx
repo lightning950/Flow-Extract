@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import type { InvoiceSummaryItem } from '../types';
-import { getInitials, getHue, formatMoney } from '../utils/format';
+import { formatMoney } from '../utils/format';
 
 interface QueueProps {
   invoices: InvoiceSummaryItem[];
@@ -208,30 +208,21 @@ export const Queue: React.FC<QueueProps> = ({
                   }
                 }}
               >
-                <span
-                  className="vendor-mark"
-                  style={{ ['--h' as any]: getHue(inv.vendor_name) }}
-                  aria-hidden="true"
-                >
-                  {getInitials(inv.vendor_name)}
-                </span>
+                {inv.needs_review ? (
+                  <span
+                    className="row-dot"
+                    title="Needs review"
+                    aria-label="Needs review"
+                  />
+                ) : (
+                  <span aria-hidden="true" />
+                )}
                 <span className="row-vendor" title={inv.vendor_name}>
                   {inv.vendor_name || 'Unknown Vendor'}
                 </span>
                 <span className="row-amt">{formatMoney(inv.total, inv.currency)}</span>
                 <span className="row-ref">#{inv.invoice_number || 'UNKNOWN'}</span>
                 <span className="row-date">{inv.invoice_date || '—'}</span>
-                <span className="row-meta">
-                  {inv.needs_review ? (
-                    <span className="badge warn">
-                      {inv.issues_count > 1 ? `${inv.issues_count} actions needed` : 'Action required'}
-                    </span>
-                  ) : inv.human_reviewed ? (
-                    <span className="badge ok">Approved</span>
-                  ) : (
-                    <span className="badge neutral">Passed checks</span>
-                  )}
-                </span>
               </li>
             );
           })

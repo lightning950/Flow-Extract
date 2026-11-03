@@ -445,22 +445,77 @@ kbd {
   flex: 1;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: var(--sp-2);
+  padding: 0;
 }
 .row {
-  display: grid; grid-template-columns: 36px 1fr auto; column-gap: var(--sp-3); row-gap: 2px;
-  padding: var(--sp-3); border-radius: var(--r-md); cursor: pointer; border: 1px solid transparent;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto;
+  column-gap: var(--sp-3);
+  row-gap: 0;
+  align-items: baseline;
+  padding: 10px var(--sp-4);
+  cursor: pointer;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  border-left: 2px solid transparent;
+  height: 48px;
+  box-sizing: border-box;
 }
-.row + .row { margin-top: 2px; }
+.row:first-child { border-top: 1px solid var(--border); }
 .row:hover { background: var(--subtle); }
-.row[aria-selected="true"] { background: var(--brand-soft); border-color: var(--brand-line); }
-.row .vendor-mark { grid-row: 1 / span 3; }
-.row-vendor { font-weight: 600; font-size: var(--fs-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.row-amt { font-weight: 600; font-size: var(--fs-sm); text-align: right; }
-.row-ref { font-size: var(--fs-xs); color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.row-date { font-size: var(--fs-xs); color: var(--text-3); text-align: right; white-space: nowrap; }
-.row-meta { grid-column: 2 / -1; margin-top: 6px; display: flex; min-width: 0; }
-.row-meta .badge { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.row[aria-selected="true"] {
+  background: var(--muted);
+  border-left-color: var(--text);
+}
+/* Status dot — only rendered for needs-review items */
+.row-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn-dot, var(--warn-fg));
+  flex: none;
+  grid-row: 1 / span 2;
+  align-self: center;
+}
+/* Left stack: vendor name (row 1) + invoice ref (row 2) */
+.row-vendor {
+  font-weight: 500;
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.2;
+}
+.row-ref {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.2;
+}
+/* Right stack: amount (row 1) + date (row 2), right-aligned mono */
+.row-amt {
+  font-family: var(--font-mono);
+  font-weight: 500;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+  line-height: 1.2;
+}
+.row-date {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+  text-align: right;
+  white-space: nowrap;
+  line-height: 1.2;
+}
 .empty { padding: var(--sp-8) var(--sp-4); text-align: center; color: var(--text-2); font-size: var(--fs-sm); }
 .empty strong { display: block; color: var(--text); margin-bottom: 4px; font-size: var(--fs-md); }
 

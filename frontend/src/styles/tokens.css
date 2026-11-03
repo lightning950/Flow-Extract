@@ -1,10 +1,6 @@
-/* Ledger Stream v2 — design tokens
-   Every text/background pair below is checked for WCAG AA (4.5:1 text,
-   3:1 for control borders and focus rings). See CONTRAST.md. */
-
 :root {
   /* Neutrals (zinc) */
-  --bg:        #FAFAFA;  /* app background */
+  --bg:        #fafafa;  /* app background */
   --surface:   #FFFFFF;  /* panels, cards, inputs */
   --subtle:    #F4F4F5;  /* hover, table head, viewer canvas */
   --muted:     #EDEDEF;  /* selected row, pressed */
@@ -73,17 +69,39 @@
   }
 }
 :root[data-theme="dark"] {
-  --bg: #0E0E11; --surface: #151518; --subtle: #1C1C20; --muted: #242429;
-  --border: #2A2A30; --control: #6E6E78;
-  --text: #F4F4F5; --text-2: #B4B4BC; --text-3: #94949E;
-  --brand: #8CA3FF; --brand-soft: #1B2140; --brand-line: #34407A;
-  --btn-bg: #F4F4F5; --btn-fg: #18181B; --btn-hover: #FFFFFF;
-  --warn-fg: #F7B955; --warn-bg: #2A1F0D; --warn-line: #5C4115;
-  --ok-fg: #5FD39A; --ok-bg: #0F2619; --ok-line: #1F5236;
-  --err-fg: #FF8A80; --err-bg: #2D1414; --err-line: #6A2522;
-  --info-fg: #8CA3FF; --info-bg: #1B2140; --info-line: #34407A;
-  --shadow-xs: 0 1px 2px rgba(0,0,0,.4);
-  --shadow-sm: 0 1px 3px rgba(0,0,0,.5);
-  --shadow-lg: 0 12px 28px -6px rgba(0,0,0,.6);
+  /* surfaces: one neutral family, 3 steps */
+  --bg: #0E0E11;
+  --surface: #141418;
+  --subtle: #1A1A1F;
+  --muted: #202026;
+
+  /* borders: quiet by default */
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --control: rgba(255, 255, 255, 0.04);
+
+  /* text */
+  --text: #ECECEF;
+  --text-2: #A0A0AA;
+  --text-3: #70707A;
+
+  /* brand / buttons */
+  --brand: #ECECEF;
+  --brand-soft: rgba(255, 255, 255, 0.08);
+  --brand-line: var(--border);
+  --btn-bg: #ECECEF;
+  --btn-fg: #141418;
+  --btn-hover: #FFFFFF;
+
+  /* status: amber = needs review, red = blocking error only */
+  --warn-fg: #F2B84B; --warn-bg: rgba(242, 184, 75, 0.10); --warn-line: rgba(242, 184, 75, 0.25);
+  --err-fg:  #FF8078; --err-bg:  rgba(255, 90, 80, 0.10);  --err-line:  rgba(255, 90, 80, 0.28);
+  --ok-fg:   #4FCB8F; --ok-bg:   rgba(79, 203, 143, 0.10); --ok-line:   rgba(79, 203, 143, 0.25);
+  --info-fg: #8CA3FF; --info-bg: rgba(140, 163, 255, 0.10); --info-line: rgba(140, 163, 255, 0.25);
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, .4);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, .5);
+  --shadow-lg: 0 12px 28px -6px rgba(0, 0, 0, .6);
   color-scheme: dark;
 }
+.num { font-variant-numeric: tabular-nums; text-align: right; }
