@@ -113,6 +113,30 @@ def list_invoices(
     return items
 
 
+def _get_existing_invoices_index(exclude_id: str | None = None) -> list[dict]:
+    """Index existing invoices for cross-document duplicate detection."""
+    index = []
+    if not OUTPUT_DIR.exists():
+        return index
+    for p in OUTPUT_DIR.glob("*.json"):
+        if exclude_id and p.stem == exclude_id:
+            continue
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            inv = d.get("invoice", {})
+            src = find_sample_file(p.stem)
+            index.append({
+                "id": p.stem,
+                "source_file": src.name if src else p.stem,
+                "vendor_name": inv.get("vendor_name"),
+                "invoice_number": inv.get("invoice_number"),
+                "total": inv.get("total"),
+            })
+        except Exception:
+            pass
+    return index
+
+
 @app.get("/api/invoices/{invoice_id}")
 def get_invoice_detail(invoice_id: str):
     """
@@ -130,7 +154,8 @@ def get_invoice_detail(invoice_id: str):
 
     # Dynamic re-validation if not human-reviewed
     if not res.human_reviewed:
-        fresh_issues = validate_invoice(inv)
+        existing_index = _get_existing_invoices_index(exclude_id=invoice_id)
+        fresh_issues = validate_invoice(inv, existing_invoices=existing_index, current_id=invoice_id)
         fresh_needs_review = any(i.severity == "error" for i in fresh_issues)
         if fresh_needs_review != res.needs_review or len(fresh_issues) != len(res.validation_issues):
             res.validation_issues = fresh_issues
@@ -191,6 +216,95 @@ def get_invoice_detail(invoice_id: str):
     }
 
 
+@app.post("/api/invoices/upload")
+async def upload_invoice(file: UploadFile = File(...)):
+    """
+    Accepts an uploaded invoice file (.pdf, .png, .jpg, .jpeg, .webp, .eml),
+    saves to samples/, runs ingestion & Gemini LLM extraction, applies
+    deterministic statutory validation, persists the output record,
+    and returns the freshly audited invoice data.
+    """
+    try:
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="File name is missing")
+
+        filename = Path(file.filename).name
+        ext = Path(filename).suffix.lower()
+        allowed_exts = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".eml"}
+        if ext not in allowed_exts:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported format '{ext}'. Allowed formats: {', '.join(allowed_exts)}",
+            )
+
+        SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
+        base_stem = Path(filename).stem
+        ext = Path(filename).suffix.lower()
+
+        # If a document with this filename already exists, allocate a distinct copy stem (e.g. name_1)
+        # so both original and re-uploaded invoices coexist concurrently in the queue for duplicate detection
+        target_stem = base_stem
+        target_sample_path = SAMPLES_DIR / f"{target_stem}{ext}"
+        counter = 1
+        while target_sample_path.exists() or (OUTPUT_DIR / f"{target_stem}.json").exists():
+            target_stem = f"{base_stem}_{counter}"
+            target_sample_path = SAMPLES_DIR / f"{target_stem}{ext}"
+            counter += 1
+
+        # Save file contents to samples/
+        contents = await file.read()
+        if not contents:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty (0 bytes).")
+        target_sample_path.write_bytes(contents)
+
+        # 1. Ingest file into normalized format
+        try:
+            ingested = ingest_file(target_sample_path)
+        except Exception as e:
+            print(f"[Upload Error] Ingest failed: {e}")
+            raise HTTPException(status_code=500, detail=f"Failed to ingest file '{filename}': {e}")
+
+        # 2. Extract structured fields with Gemini
+        try:
+            extraction_result = extract_invoice(ingested)
+            if not extraction_result:
+                raise HTTPException(status_code=500, detail="LLM extraction failed to produce valid structure")
+        except Exception as e:
+            print(f"[Upload Error] Extraction failed: {e}")
+            raise HTTPException(status_code=500, detail=f"Extraction failed: {e}")
+
+        # 3. Apply deterministic statutory validation
+        try:
+            existing_index = _get_existing_invoices_index(exclude_id=target_sample_path.stem)
+            extraction_result.validation_issues = validate_invoice(
+                extraction_result.invoice,
+                existing_invoices=existing_index,
+                current_id=target_sample_path.stem,
+            )
+            extraction_result.needs_review = any(
+                i.severity == "error" for i in extraction_result.validation_issues
+            )
+            extraction_result.human_reviewed = False
+
+            # 4. Save to output/
+            OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+            json_path = OUTPUT_DIR / f"{target_sample_path.stem}.json"
+            json_path.write_text(extraction_result.model_dump_json(indent=2), encoding="utf-8")
+
+            # Return full detail matching get_invoice_detail
+            return get_invoice_detail(target_sample_path.stem)
+        except Exception as e:
+            print(f"[Upload Error] Validation/Save failed: {e}")
+            raise HTTPException(status_code=500, detail=f"Post-processing failed: {e}")
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Server error: {e}")
+
+
 @app.post("/api/invoices/{invoice_id}")
 def update_invoice(invoice_id: str, payload: dict[str, Any]):
     """
@@ -210,7 +324,8 @@ def update_invoice(invoice_id: str, payload: dict[str, Any]):
     updated_inv = Invoice(**payload)
     result.invoice = updated_inv
 
-    saved_result = save_correction(json_path, result)
+    existing_index = _get_existing_invoices_index(exclude_id=invoice_id)
+    saved_result = save_correction(json_path, result, existing_invoices=existing_index)
     if force_approve:
         saved_result.needs_review = False
         saved_result.human_reviewed = True
@@ -292,63 +407,6 @@ def download_export_excel():
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": 'attachment; filename="invoices_export.xlsx"'},
     )
-
-
-@app.post("/api/invoices/upload")
-async def upload_invoice(file: UploadFile = File(...)):
-    """
-    Accepts an uploaded invoice file (.pdf, .png, .jpg, .jpeg, .webp, .eml),
-    saves to samples/, runs ingestion & Gemini LLM extraction, applies
-    deterministic statutory validation, persists the output record,
-    and returns the freshly audited invoice data.
-    """
-    if not file.filename:
-        raise HTTPException(status_code=400, detail="File name is missing")
-
-    filename = Path(file.filename).name
-    ext = Path(filename).suffix.lower()
-    allowed_exts = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".eml"}
-    if ext not in allowed_exts:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported format '{ext}'. Allowed formats: {', '.join(allowed_exts)}",
-        )
-
-    SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
-    target_sample_path = SAMPLES_DIR / filename
-
-    # Save file contents to samples/
-    contents = await file.read()
-    target_sample_path.write_bytes(contents)
-
-    # 1. Ingest file into normalized format
-    try:
-        ingested = ingest_file(target_sample_path)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to ingest file: {e}")
-
-    # 2. Extract structured fields with Gemini
-    try:
-        extraction_result = extract_invoice(ingested)
-        if not extraction_result:
-            raise HTTPException(status_code=500, detail="LLM extraction failed to produce valid structure")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Extraction failed: {e}")
-
-    # 3. Apply deterministic statutory validation
-    extraction_result.validation_issues = validate_invoice(extraction_result.invoice)
-    extraction_result.needs_review = any(
-        i.severity == "error" for i in extraction_result.validation_issues
-    )
-    extraction_result.human_reviewed = False
-
-    # 4. Save to output/
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    json_path = OUTPUT_DIR / f"{target_sample_path.stem}.json"
-    json_path.write_text(extraction_result.model_dump_json(indent=2), encoding="utf-8")
-
-    # Return full detail matching get_invoice_detail
-    return get_invoice_detail(target_sample_path.stem)
 
 
 # Mount pre-built React frontend if present

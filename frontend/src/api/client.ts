@@ -57,9 +57,10 @@ export const getExportExcelUrl = (): string => {
 export const uploadInvoiceFile = async (file: File): Promise<InvoiceDetailResponse> => {
   const formData = new FormData();
   formData.append('file', file);
+  // Do NOT set Content-Type header manually: Axios automatically attaches
+  // the required multipart boundary when passing FormData.
   const { data } = await api.post<InvoiceDetailResponse>('/invoices/upload', formData, {
-    headers: { 'Content-Type': 'multipart/form-data' },
-    timeout: 90000, // LLM extraction can take up to 20-30s
+    timeout: 120000, // LLM extraction can take up to 30-45s
   });
   return data;
 };

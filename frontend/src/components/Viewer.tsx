@@ -128,9 +128,24 @@ export const Viewer: React.FC<ViewerProps> = ({ invoice, isLoading }) => {
                   <div className="sub">{invoice.invoice.invoice_date || '—'}</div>
                 </div>
               </div>
-              <div style={{ marginTop: '24px', whiteSpace: 'pre-wrap', fontFamily: 'var(--font)', fontSize: '13px', lineHeight: '1.6', color: 'var(--text)' }}>
-                {invoice.email_text || 'No message content could be extracted from email body.'}
-              </div>
+              {(() => {
+                const raw = invoice.email_text || '';
+                const sepIdx = raw.indexOf('--- Receipt Body ---');
+                const headers = sepIdx >= 0 ? raw.slice(0, sepIdx).trim() : '';
+                const body = sepIdx >= 0 ? raw.slice(sepIdx + '--- Receipt Body ---'.length).trim() : raw.trim();
+                return (
+                  <>
+                    {headers && (
+                      <div className="doc-email-headers">{headers}</div>
+                    )}
+                    {body ? (
+                      <div className="doc-email-body">{body}</div>
+                    ) : (
+                      <div className="doc-email-body">No message content could be extracted from email body.</div>
+                    )}
+                  </>
+                );
+              })()}
             </div>
           ) : (
             <div

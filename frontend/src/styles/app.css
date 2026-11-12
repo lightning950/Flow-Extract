@@ -605,6 +605,26 @@ kbd {
 .doc .totals .grand { border-top: 2px solid #1d2433; margin-top: 6px; padding-top: 8px; font-weight: 600; font-size: 15px; }
 .doc .foot { margin: 36px 0 0; color: #555d6e; font-size: 11.5px; }
 
+/* Email receipt body rendering */
+.doc-email-headers {
+  margin-top: 24px;
+  padding: 14px 16px;
+  background: #f6f7f9;
+  border: 1px solid #e4e4e7;
+  border-radius: 4px;
+  white-space: pre-wrap;
+  font: 400 12px/1.65 var(--font);
+  color: #555d6e;
+  word-break: break-word;
+}
+.doc-email-body {
+  margin-top: 20px;
+  white-space: pre-wrap;
+  font: 400 13.5px/1.7 var(--font);
+  color: #1d2433;
+  word-break: break-word;
+}
+
 .doc [data-src] { border-radius: 3px; padding: 0 3px; margin: 0 -3px; transition: background-color .12s, box-shadow .12s; }
 .marks-on .doc [data-src] { background: var(--mark); box-shadow: inset 0 0 0 1px var(--mark-line); }
 .marks-on .doc [data-src].is-err { background: var(--mark-err); box-shadow: inset 0 0 0 1px var(--mark-err-line); }
@@ -710,6 +730,45 @@ kbd {
 }
 .toast.show { opacity: 1; transform: none; }
 .toast svg { color: var(--ok-dot); }
+
+/* Dialog / Confirmation */
+.dialog-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+  display: grid;
+  place-items: center;
+  z-index: 100;
+  padding: var(--sp-4);
+}
+.dialog-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-lg);
+  width: 100%;
+  max-width: 420px;
+  padding: var(--sp-5);
+  display: grid;
+  gap: var(--sp-3);
+}
+.dialog-title {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text);
+  margin: 0;
+}
+.dialog-body {
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  color: var(--text-2);
+}
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+}
 
 /* ---------- Responsive ---------- */
 @media (max-width: 1180px) {

@@ -503,43 +503,85 @@ def check_currency_sanity(invoice: Invoice) -> list[ValidationIssue]:
     return issues
 
 
+def _normalize_vendor_name(name: str) -> str:
+    """Strip common corporate suffixes and non-alphanumeric characters for comparison."""
+    n = name.lower()
+    for suffix in (
+        "private limited",
+        "pvt ltd",
+        "pvt. ltd.",
+        "limited",
+        "ltd.",
+        "ltd",
+        "inc.",
+        "inc",
+        "corp.",
+        "corp",
+        "corporation",
+        "llc",
+        "enterprises",
+        "services",
+    ):
+        n = re.sub(rf"\b{re.escape(suffix)}\b", "", n)
+    return re.sub(r"[^a-z0-9]", "", n)
+
+
+def _normalize_invoice_number(num: str) -> str:
+    """Strip leading hash, formatting spaces, slashes and dashes for comparison."""
+    clean = re.sub(r"^[#\s]+", "", str(num).lower())
+    return re.sub(r"[^a-z0-9]", "", clean)
+
+
 def check_duplicate(
     invoice: Invoice,
     existing_invoices: list[Invoice | dict] | None = None,
+    current_id: str | None = None,
 ) -> list[ValidationIssue]:
     """
-    Detects if an invoice matches an already processed invoice
-    by (normalized vendor_name, normalized invoice_number, total).
+    Detects duplicate bills by matching normalized vendor name and invoice number.
+    Option A: Strict (vendor_name + invoice_number).
     """
     if not existing_invoices:
         return []
-    if not invoice.vendor_name or not invoice.invoice_number or invoice.total is None:
+    if not invoice.vendor_name or not invoice.invoice_number:
         return []
 
-    norm_vendor = re.sub(r"[^a-z0-9]", "", invoice.vendor_name.lower())
-    norm_num = re.sub(r"[^a-z0-9]", "", invoice.invoice_number.lower())
+    norm_vendor = _normalize_vendor_name(invoice.vendor_name)
+    norm_num = _normalize_invoice_number(invoice.invoice_number)
+
+    # Don't match on generic or empty numbers
+    if len(norm_vendor) < 2 or len(norm_num) < 2:
+        return []
+    if norm_num in {"unknown", "na", "null", "none", "0"}:
+        return []
 
     for other in existing_invoices:
-        o_vendor = other.vendor_name if hasattr(other, "vendor_name") else other.get("vendor_name")
-        o_num = other.invoice_number if hasattr(other, "invoice_number") else other.get("invoice_number")
-        o_total = other.total if hasattr(other, "total") else other.get("total")
+        o_id = other.get("id") if isinstance(other, dict) else getattr(other, "id", None)
+        if current_id and o_id and str(o_id) == str(current_id):
+            continue
 
-        if not o_vendor or not o_num or o_total is None:
+        o_vendor = other.get("vendor_name") if isinstance(other, dict) else getattr(other, "vendor_name", None)
+        o_num = other.get("invoice_number") if isinstance(other, dict) else getattr(other, "invoice_number", None)
+
+        if not o_vendor or not o_num:
             continue
 
         if (
-            norm_vendor == re.sub(r"[^a-z0-9]", "", str(o_vendor).lower())
-            and norm_num == re.sub(r"[^a-z0-9]", "", str(o_num).lower())
-            and _close(invoice.total, float(o_total))
+            _normalize_vendor_name(str(o_vendor)) == norm_vendor
+            and _normalize_invoice_number(str(o_num)) == norm_num
         ):
-            return [ValidationIssue(
-                check="duplicate_invoice",
-                severity="error",
-                message=(
-                    f"Duplicate invoice detected: matches existing record "
-                    f"vendor='{invoice.vendor_name}', number='{invoice.invoice_number}', total={invoice.total}."
-                ),
-            )]
+            source_file = (
+                other.get("source_file")
+                if isinstance(other, dict)
+                else getattr(other, "source_file", None)
+            ) or o_id or "another file"
+            return [
+                ValidationIssue(
+                    check="duplicate_invoice",
+                    severity="error",
+                    message=f"Invoice #{invoice.invoice_number} from {invoice.vendor_name} matches {source_file}.",
+                )
+            ]
 
     return []
 
@@ -561,11 +603,12 @@ CHECKS: list[Callable[[Invoice], list[ValidationIssue]]] = [
 def validate_invoice(
     invoice: Invoice,
     existing_invoices: list[Invoice | dict] | None = None,
+    current_id: str | None = None,
 ) -> list[ValidationIssue]:
     """Run every registered check and collect all issues."""
     issues: list[ValidationIssue] = []
     for check in CHECKS:
         issues.extend(check(invoice))
     if existing_invoices:
-        issues.extend(check_duplicate(invoice, existing_invoices))
+        issues.extend(check_duplicate(invoice, existing_invoices, current_id=current_id))
     return issues

@@ -7,6 +7,7 @@ export interface LineItem {
 }
 
 export interface HumanizedIssue {
+  check?: string;
   category: string;
   field: string;
   title: string;

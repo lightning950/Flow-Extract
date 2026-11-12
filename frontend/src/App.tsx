@@ -20,6 +20,7 @@ export function App() {
   const [isUploading, setIsUploading] = useState(false);
   const [uploadFileName, setUploadFileName] = useState('');
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [showDuplicateConfirm, setShowDuplicateConfirm] = useState(false);
 
   // Sync theme with data-theme attribute on root
   useEffect(() => {
@@ -105,7 +106,7 @@ export function App() {
     }
   }, [currentIndex, invoices]);
 
-  const handleApprove = async () => {
+  const executeApproval = async () => {
     if (!currentInvoice) return;
     try {
       await saveInvoiceCorrection(currentInvoice.id, currentInvoice.invoice, true);
@@ -115,11 +116,24 @@ export function App() {
         human_reviewed: true,
         humanized_issues: [],
       });
-      showToast('Invoice approved & marked verified');
+      setShowDuplicateConfirm(false);
+      showToast('Invoice approved');
       loadData();
     } catch (e) {
       console.error('Failed to approve invoice:', e);
     }
+  };
+
+  const handleApprove = async () => {
+    if (!currentInvoice) return;
+    const hasDuplicateIssue = currentInvoice.humanized_issues?.some(
+      (iss) => iss.check === 'duplicate_invoice'
+    );
+    if (hasDuplicateIssue) {
+      setShowDuplicateConfirm(true);
+      return;
+    }
+    await executeApproval();
   };
 
   useEffect(() => {
@@ -164,7 +178,18 @@ export function App() {
       showToast(`'${file.name}' extracted & audited successfully`);
     } catch (err: any) {
       console.error('Invoice upload failed:', err);
-      const detail = err.response?.data?.detail || err.message || 'Failed to extract invoice';
+      let detail = 'Failed to extract invoice';
+      if (err.response?.data) {
+        if (typeof err.response.data === 'string') {
+          detail = err.response.data;
+        } else if (err.response.data.detail) {
+          detail = typeof err.response.data.detail === 'string'
+            ? err.response.data.detail
+            : JSON.stringify(err.response.data.detail);
+        }
+      } else if (err.message) {
+        detail = err.message;
+      }
       setUploadError(detail);
       showToast(`Import error: ${detail}`);
     } finally {
@@ -321,6 +346,44 @@ export function App() {
         </div>
       </section>
       </div>
+
+      {/* Duplicate Approval Confirmation Modal */}
+      {showDuplicateConfirm && currentInvoice && (
+        <div
+          className="dialog-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="dialog-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowDuplicateConfirm(false);
+          }}
+        >
+          <div className="dialog-card">
+            <h3 id="dialog-title" className="dialog-title">Approve duplicate bill?</h3>
+            <p className="dialog-body">
+              This invoice shares the same invoice number with an existing bill from{' '}
+              <b>{currentInvoice.invoice.vendor_name || 'this vendor'}</b>.
+              Are you sure you want to approve this bill for settlement?
+            </p>
+            <div className="dialog-actions">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setShowDuplicateConfirm(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={executeApproval}
+              >
+                Approve anyway
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Floating Toast Notification */}
       <div className={`toast ${toastMessage ? 'show' : ''}`} id="toast" role="status" aria-live="polite">

@@ -131,9 +131,9 @@ def humanize_issue(issue: ValidationIssue, invoice: Any) -> dict[str, str]:
         action = "Locate the final payable amount on the document and enter it in the Total field."
 
     elif check == "duplicate_invoice":
-        title = "Potential Duplicate Invoice"
+        title = "Duplicate invoice"
         message = issue.message
-        action = "Verify if this invoice has already been submitted or processed in a previous batch."
+        action = "Check against the existing record before approving."
 
     return {
         "check": check,

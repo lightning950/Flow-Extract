@@ -260,51 +260,55 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
         ) : (
           /* Review Tab */
           <>
-            {/* 1. Mismatch / Attention Alert */}
+            {/* 1. Mismatch / Attention Alerts */}
             {invoice.humanized_issues && invoice.humanized_issues.length > 0 ? (
-              <div className="alert" role="alert">
-                <div className="alert-head">
-                  <span className="alert-icon" aria-hidden="true">
-                    <svg viewBox="0 0 16 16">
-                      <path d="M8 2.2l6 10.6H2z" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
-                      <path d="M8 6.5v3" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-                      <circle cx="8" cy="11.3" r=".85" fill="currentColor" />
-                    </svg>
-                  </span>
-                  <div>
-                    <div className="alert-title">{invoice.humanized_issues[0].title}</div>
-                    <div className="alert-body">{invoice.humanized_issues[0].what_is_wrong}</div>
-                  </div>
-                </div>
-
-                {Math.abs(discrepancy) > 0.05 && (
-                  <div className="recon">
-                    <div>
-                      <span>Line items sum</span>
-                      <b>{formatMoney(lineItemsSum, formData.currency)}</b>
-                    </div>
-                    {taxesSum > 0 && (
+              <div style={{ display: 'grid', gap: 'var(--sp-3)' }}>
+                {invoice.humanized_issues.map((iss, idx) => (
+                  <div key={idx} className="alert" role="alert">
+                    <div className="alert-head">
+                      <span className="alert-icon" aria-hidden="true">
+                        <svg viewBox="0 0 16 16">
+                          <path d="M8 2.2l6 10.6H2z" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+                          <path d="M8 6.5v3" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                          <circle cx="8" cy="11.3" r=".85" fill="currentColor" />
+                        </svg>
+                      </span>
                       <div>
-                        <span>Taxes</span>
-                        <b>+{formatMoney(taxesSum, formData.currency)}</b>
+                        <div className="alert-title">{iss.title}</div>
+                        <div className="alert-body">{iss.what_is_wrong}</div>
+                      </div>
+                    </div>
+
+                    {Math.abs(discrepancy) > 0.05 && (iss.category === 'RECONCILIATION' || iss.check?.includes('sum') || iss.check?.includes('total')) && (
+                      <div className="recon">
+                        <div>
+                          <span>Line items sum</span>
+                          <b>{formatMoney(lineItemsSum, formData.currency)}</b>
+                        </div>
+                        {taxesSum > 0 && (
+                          <div>
+                            <span>Taxes</span>
+                            <b>+{formatMoney(taxesSum, formData.currency)}</b>
+                          </div>
+                        )}
+                        <div className="sum">
+                          <span>Calculated total</span>
+                          <b>{formatMoney(calcTotal, formData.currency)}</b>
+                        </div>
+                        <div className="diff">
+                          <span>Discrepancy</span>
+                          <b>{discrepancy > 0 ? `+${formatMoney(discrepancy, formData.currency)}` : formatMoney(discrepancy, formData.currency)}</b>
+                        </div>
                       </div>
                     )}
-                    <div className="sum">
-                      <span>Calculated total</span>
-                      <b>{formatMoney(calcTotal, formData.currency)}</b>
-                    </div>
-                    <div className="diff">
-                      <span>Discrepancy</span>
-                      <b>{discrepancy > 0 ? `+${formatMoney(discrepancy, formData.currency)}` : formatMoney(discrepancy, formData.currency)}</b>
+
+                    <div className="alert-actions">
+                      <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-2)' }}>
+                        <b>Action needed:</b> {iss.action_needed}
+                      </span>
                     </div>
                   </div>
-                )}
-
-                <div className="alert-actions">
-                  <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-2)' }}>
-                    <b>Action needed:</b> {invoice.humanized_issues[0].action_needed}
-                  </span>
-                </div>
+                ))}
               </div>
             ) : (
               <div className="alert done" role="status">

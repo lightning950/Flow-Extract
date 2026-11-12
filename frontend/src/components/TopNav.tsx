@@ -28,9 +28,11 @@ export const TopNav: React.FC<TopNavProps> = ({
     if (file) {
       onUploadFile(file);
     }
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
-    }
+    setTimeout(() => {
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+    }, 500);
   };
 
   const stpRate = kpis?.stp_rate ?? 90.5;

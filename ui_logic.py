@@ -16,8 +16,9 @@ import pandas as pd
 from extract import ExtractionResult
 from validate import validate_invoice
 
-SAMPLES_DIR = Path("samples")
-OUTPUT_DIR = Path("output")
+ROOT_DIR = Path(__file__).resolve().parent
+SAMPLES_DIR = ROOT_DIR / "samples"
+OUTPUT_DIR = ROOT_DIR / "output"
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 PDF_EXTENSIONS = {".pdf"}
@@ -35,28 +36,50 @@ def find_sample_file(stem: str) -> Path | None:
 
 def load_results() -> list[tuple[Path | None, Path, ExtractionResult]]:
     """Load every output JSON, paired with its source file."""
-    results = []
+    raw_entries: list[tuple[Path | None, Path, ExtractionResult]] = []
     if not OUTPUT_DIR.exists():
         return []
+
     for json_path in sorted(OUTPUT_DIR.glob("*.json")):
         try:
             data = json.loads(json_path.read_text(encoding="utf-8"))
             result = ExtractionResult(**data)
-            # Dynamic re-validation: keep unreviewed files synchronized with engine rules
-            if not result.human_reviewed:
-                fresh_issues = validate_invoice(result.invoice)
-                fresh_needs_review = any(i.severity == "error" for i in fresh_issues)
-                if fresh_needs_review != result.needs_review or len(fresh_issues) != len(result.validation_issues):
-                    result.validation_issues = fresh_issues
-                    result.needs_review = fresh_needs_review
-                    try:
-                        json_path.write_text(result.model_dump_json(indent=2), encoding="utf-8")
-                    except Exception:
-                        pass
             source_path = find_sample_file(json_path.stem)
-            results.append((source_path, json_path, result))
+            raw_entries.append((source_path, json_path, result))
         except Exception as e:
             print(f"Error loading {json_path.name}: {e}")
+
+    # Build index of existing invoices for cross-document duplicate detection
+    existing_index = [
+        {
+            "id": jp.stem,
+            "source_file": sp.name if sp else jp.stem,
+            "vendor_name": r.invoice.vendor_name,
+            "invoice_number": r.invoice.invoice_number,
+            "total": r.invoice.total,
+        }
+        for sp, jp, r in raw_entries
+    ]
+
+    results = []
+    for source_path, json_path, result in raw_entries:
+        # Dynamic re-validation: keep unreviewed files synchronized with engine rules
+        if not result.human_reviewed:
+            fresh_issues = validate_invoice(
+                result.invoice,
+                existing_invoices=existing_index,
+                current_id=json_path.stem,
+            )
+            fresh_needs_review = any(i.severity == "error" for i in fresh_issues)
+            if fresh_needs_review != result.needs_review or len(fresh_issues) != len(result.validation_issues):
+                result.validation_issues = fresh_issues
+                result.needs_review = fresh_needs_review
+                try:
+                    json_path.write_text(result.model_dump_json(indent=2), encoding="utf-8")
+                except Exception:
+                    pass
+        results.append((source_path, json_path, result))
+
     return results
 
 
@@ -243,11 +266,19 @@ def generate_export_excel(results: list[tuple[Path | None, Path, ExtractionResul
     return output_buffer.getvalue()
 
 
-def save_correction(json_path: Path, corrected_result: ExtractionResult) -> ExtractionResult:
+def save_correction(
+    json_path: Path,
+    corrected_result: ExtractionResult,
+    existing_invoices: list[dict] | None = None,
+) -> ExtractionResult:
     """
     Persist a human-edited ExtractionResult and re-run deterministic validation.
     """
-    corrected_result.validation_issues = validate_invoice(corrected_result.invoice)
+    corrected_result.validation_issues = validate_invoice(
+        corrected_result.invoice,
+        existing_invoices=existing_invoices,
+        current_id=json_path.stem,
+    )
     corrected_result.human_reviewed = True
     corrected_result.needs_review = any(
         i.severity == "error" for i in corrected_result.validation_issues
