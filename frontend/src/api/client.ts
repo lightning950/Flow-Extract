@@ -41,6 +41,16 @@ export const saveInvoiceCorrection = async (
   return data;
 };
 
+export const rejectInvoice = async (id: string, reason?: string): Promise<InvoiceDetailResponse> => {
+  const { data } = await api.post<InvoiceDetailResponse>(`/invoices/${id}/reject`, { reason });
+  return data;
+};
+
+export const restoreInvoice = async (id: string): Promise<InvoiceDetailResponse> => {
+  const { data } = await api.post<InvoiceDetailResponse>(`/invoices/${id}/restore`);
+  return data;
+};
+
 export const getPreviewUrl = (id: string, page = 0): string => {
   return `/api/invoices/${id}/preview?page=${page}&t=${Date.now()}`;
 };

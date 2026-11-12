@@ -53,8 +53,9 @@ export const Queue: React.FC<QueueProps> = ({
   };
 
   const filtered = invoices.filter((item) => {
-    if (filter === 'NEEDS_REVIEW' && !item.needs_review) return false;
-    if (filter === 'APPROVED' && item.needs_review) return false;
+    if (filter === 'NEEDS_REVIEW' && (item.rejected || !item.needs_review)) return false;
+    if (filter === 'APPROVED' && (item.rejected || item.needs_review)) return false;
+    if (filter === 'REJECTED' && !item.rejected) return false;
 
     if (!search.trim()) return true;
     const q = search.toLowerCase();
@@ -65,8 +66,9 @@ export const Queue: React.FC<QueueProps> = ({
     );
   });
 
-  const needsReviewCount = invoices.filter((i) => i.needs_review).length;
-  const approvedCount = invoices.filter((i) => !i.needs_review).length;
+  const needsReviewCount = invoices.filter((i) => i.needs_review && !i.rejected).length;
+  const approvedCount = invoices.filter((i) => !i.needs_review && !i.rejected).length;
+  const rejectedCount = invoices.filter((i) => i.rejected).length;
 
   return (
     <section
@@ -116,7 +118,7 @@ export const Queue: React.FC<QueueProps> = ({
             aria-selected={filter === 'NEEDS_REVIEW'}
             onClick={() => onFilterChange('NEEDS_REVIEW')}
           >
-            Needs review <span>{needsReviewCount}</span>
+            Review <span>{needsReviewCount}</span>
           </button>
           <button
             role="tab"
@@ -127,6 +129,13 @@ export const Queue: React.FC<QueueProps> = ({
           </button>
           <button
             role="tab"
+            aria-selected={filter === 'REJECTED'}
+            onClick={() => onFilterChange('REJECTED')}
+          >
+            Rejected <span>{rejectedCount}</span>
+          </button>
+          <button
+            role="tab"
             aria-selected={filter === 'ALL'}
             onClick={() => onFilterChange('ALL')}
           >
@@ -134,17 +143,6 @@ export const Queue: React.FC<QueueProps> = ({
           </button>
         </div>
       </header>
-
-      {/* Uploading Status Banner */}
-      {isUploading && (
-        <div className="upload-banner">
-          <span className="spinner-sm" aria-hidden="true" />
-          <div className="upload-banner-info">
-            <strong>Extracting {uploadFileName}...</strong>
-            <span>Gemini multimodal OCR & compliance audit</span>
-          </div>
-        </div>
-      )}
 
       {/* Upload Error Banner */}
       {uploadError && (
@@ -179,12 +177,25 @@ export const Queue: React.FC<QueueProps> = ({
 
       {/* Documents List */}
       <ul className="list" id="list" role="listbox" aria-label="Document list">
+        {/* Real-time Optimistic Ingestion Row */}
+        {isUploading && (
+          <li className="row row-uploading" aria-disabled="true">
+            <span className="row-dot pulsing" aria-hidden="true" />
+            <span className="row-vendor" title={uploadFileName || 'Extracting document...'}>
+              {uploadFileName || 'Extracting document...'}
+            </span>
+            <span className="row-amt">Auditing...</span>
+            <span className="row-ref">Processing</span>
+            <span className="row-date">Just now</span>
+          </li>
+        )}
+
         {isLoading && invoices.length === 0 ? (
           <li className="empty">
             <strong>Loading documents...</strong>
             Fetching records from pipeline.
           </li>
-        ) : filtered.length === 0 ? (
+        ) : filtered.length === 0 && !isUploading ? (
           <li className="empty">
             <strong>No matching invoices</strong>
             Try searching for a different vendor or reference number.
@@ -208,7 +219,13 @@ export const Queue: React.FC<QueueProps> = ({
                   }
                 }}
               >
-                {inv.needs_review ? (
+                {inv.rejected ? (
+                  <span
+                    className="row-dot rejected"
+                    title="Rejected invoice"
+                    aria-label="Rejected invoice"
+                  />
+                ) : inv.needs_review ? (
                   <span
                     className="row-dot"
                     title="Needs review"
@@ -223,7 +240,11 @@ export const Queue: React.FC<QueueProps> = ({
                 <span className="row-amt">{formatMoney(inv.total, inv.currency)}</span>
                 <span className="row-ref">
                   #{inv.invoice_number || 'UNKNOWN'}
-                  {inv.is_duplicate && <span className="row-dup-tag"> · Duplicate</span>}
+                  {inv.rejected ? (
+                    <span className="row-rejected-tag"> · Rejected</span>
+                  ) : inv.is_duplicate ? (
+                    <span className="row-dup-tag"> · Duplicate</span>
+                  ) : null}
                 </span>
                 <span className="row-date">{inv.invoice_date || '—'}</span>
               </li>

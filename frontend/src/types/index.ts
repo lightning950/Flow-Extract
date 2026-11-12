@@ -46,6 +46,8 @@ export interface InvoiceSummaryItem {
   status: string;
   needs_review: boolean;
   human_reviewed: boolean;
+  rejected?: boolean;
+  rejection_reason?: string | null;
   issues_count: number;
   source_type: string;
   is_duplicate?: boolean;
@@ -55,6 +57,7 @@ export interface KPIs {
   total_docs: number;
   needs_review: number;
   auto_approved: number;
+  rejected_count?: number;
   stp_rate: number;
   total_spend_inr: number;
   total_spend_usd: number;
@@ -69,6 +72,9 @@ export interface InvoiceDetailResponse {
   invoice: InvoiceData;
   needs_review: boolean;
   human_reviewed: boolean;
+  rejected?: boolean;
+  rejection_reason?: string | null;
+  rejected_at?: string | null;
   model_used?: string | null;
   validation_issues: any[];
   humanized_issues: HumanizedIssue[];

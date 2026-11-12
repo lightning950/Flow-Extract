@@ -80,12 +80,25 @@ def list_invoices(
 
     for src_path, json_path, res in results:
         inv = res.invoice
-        status = "needs_review" if res.needs_review else ("human_reviewed" if res.human_reviewed else "auto_approved")
+        is_rejected = getattr(res, "rejected", False)
+        rejection_reason = getattr(res, "rejection_reason", None)
+
+        if is_rejected:
+            status = "rejected"
+        elif res.needs_review:
+            status = "needs_review"
+        elif res.human_reviewed:
+            status = "approved"
+        else:
+            status = "auto_approved"
 
         if filter_status and isinstance(filter_status, str):
-            if filter_status.lower() == "needs_review" and not res.needs_review:
+            fs = filter_status.lower()
+            if fs == "needs_review" and (is_rejected or not res.needs_review):
                 continue
-            if filter_status.lower() == "approved" and res.needs_review:
+            if fs == "approved" and (is_rejected or res.needs_review):
+                continue
+            if fs == "rejected" and not is_rejected:
                 continue
 
         if search and isinstance(search, str):
@@ -96,7 +109,7 @@ def list_invoices(
                 continue
 
         source_type = src_path.suffix.lower().replace(".", "") if src_path else "unknown"
-        is_duplicate = any(getattr(i, "check", None) == "duplicate_invoice" for i in res.validation_issues)
+        is_duplicate = False if is_rejected else any(getattr(i, "check", None) == "duplicate_invoice" for i in res.validation_issues)
 
         items.append({
             "id": json_path.stem,
@@ -108,6 +121,8 @@ def list_invoices(
             "status": status,
             "needs_review": res.needs_review,
             "human_reviewed": res.human_reviewed,
+            "rejected": is_rejected,
+            "rejection_reason": rejection_reason,
             "issues_count": len(res.validation_issues),
             "source_type": source_type,
             "is_duplicate": is_duplicate,
@@ -117,7 +132,7 @@ def list_invoices(
 
 
 def _get_existing_invoices_index(exclude_id: str | None = None) -> list[dict]:
-    """Index existing invoices for cross-document duplicate detection."""
+    """Index existing invoices for cross-document duplicate detection (excluding rejected)."""
     index = []
     if not OUTPUT_DIR.exists():
         return index
@@ -126,6 +141,8 @@ def _get_existing_invoices_index(exclude_id: str | None = None) -> list[dict]:
             continue
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
+            if d.get("rejected", False):
+                continue  # Rejected invoices must not cause duplicate collisions
             inv = d.get("invoice", {})
             src = find_sample_file(p.stem)
             mtime = p.stat().st_mtime if p.exists() else 0.0
@@ -158,8 +175,8 @@ def get_invoice_detail(invoice_id: str):
     inv = res.invoice
     src_path = find_sample_file(invoice_id)
 
-    # Dynamic re-validation if not human-reviewed
-    if not res.human_reviewed:
+    # Dynamic re-validation if not human-reviewed and not rejected
+    if not res.human_reviewed and not getattr(res, "rejected", False):
         existing_index = _get_existing_invoices_index(exclude_id=invoice_id)
         current_mtime = json_path.stat().st_mtime if json_path.exists() else None
         fresh_issues = validate_invoice(
@@ -221,6 +238,9 @@ def get_invoice_detail(invoice_id: str):
         "invoice": inv.model_dump(),
         "needs_review": res.needs_review,
         "human_reviewed": res.human_reviewed,
+        "rejected": getattr(res, "rejected", False),
+        "rejection_reason": getattr(res, "rejection_reason", None),
+        "rejected_at": getattr(res, "rejected_at", None),
         "model_used": res.model_used,
         "validation_issues": [i.model_dump() for i in res.validation_issues],
         "humanized_issues": humanized_issues,
@@ -318,6 +338,114 @@ async def upload_invoice(file: UploadFile = File(...)):
         raise HTTPException(status_code=500, detail=f"Server error: {e}")
 
 
+class RejectRequest(BaseModel):
+    reason: Optional[str] = None
+
+
+@app.post("/api/invoices/{invoice_id}/reject")
+def reject_invoice(invoice_id: str, body: RejectRequest = RejectRequest()):
+    """
+    Marks an invoice as rejected with an optional audit reason, removing it from
+    active review and moving it to the Rejected tab. Also clears duplicate flags on
+    both this invoice and surviving active copies.
+    """
+    from datetime import datetime, timezone
+
+    json_path = OUTPUT_DIR / f"{invoice_id}.json"
+    if not json_path.exists():
+        raise HTTPException(status_code=404, detail="Invoice record not found")
+
+    current_data = json.loads(json_path.read_text(encoding="utf-8"))
+    res = ExtractionResult(**current_data)
+    res.rejected = True
+    res.rejection_reason = (body.reason or "").strip() or None
+    res.rejected_at = datetime.now(timezone.utc).isoformat()
+    res.needs_review = False
+    res.human_reviewed = False
+    # Clear duplicate_invoice issues from this rejected document
+    res.validation_issues = [i for i in res.validation_issues if getattr(i, "check", None) != "duplicate_invoice"]
+    json_path.write_text(res.model_dump_json(indent=2), encoding="utf-8")
+
+    # Re-evaluate remaining invoices so their duplicate warning disappears if all copies are resolved
+    existing_index = _get_existing_invoices_index(exclude_id=invoice_id)
+    for other_path in OUTPUT_DIR.glob("*.json"):
+        if other_path.stem == invoice_id:
+            continue
+        try:
+            o_data = json.loads(other_path.read_text(encoding="utf-8"))
+            o_res = ExtractionResult(**o_data)
+            if o_res.rejected:
+                continue
+            has_dup = any(getattr(i, "check", None) == "duplicate_invoice" for i in o_res.validation_issues)
+            if has_dup:
+                fresh = validate_invoice(
+                    o_res.invoice,
+                    existing_invoices=existing_index,
+                    current_id=other_path.stem,
+                    current_mtime=other_path.stat().st_mtime if other_path.exists() else None,
+                )
+                o_res.validation_issues = fresh
+                o_res.needs_review = any(i.severity == "error" for i in fresh)
+                other_path.write_text(o_res.model_dump_json(indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    return get_invoice_detail(invoice_id)
+
+
+@app.post("/api/invoices/{invoice_id}/restore")
+def restore_invoice(invoice_id: str):
+    """
+    Restores a rejected invoice back to the active review queue and re-evaluates validation.
+    """
+    json_path = OUTPUT_DIR / f"{invoice_id}.json"
+    if not json_path.exists():
+        raise HTTPException(status_code=404, detail="Invoice record not found")
+
+    current_data = json.loads(json_path.read_text(encoding="utf-8"))
+    res = ExtractionResult(**current_data)
+    res.rejected = False
+    res.rejection_reason = None
+    res.rejected_at = None
+    res.human_reviewed = False
+
+    existing_index = _get_existing_invoices_index(exclude_id=invoice_id)
+    fresh_issues = validate_invoice(
+        res.invoice,
+        existing_invoices=existing_index,
+        current_id=invoice_id,
+        current_mtime=json_path.stat().st_mtime if json_path.exists() else None,
+    )
+    res.validation_issues = fresh_issues
+    res.needs_review = any(i.severity == "error" for i in fresh_issues)
+    json_path.write_text(res.model_dump_json(indent=2), encoding="utf-8")
+
+    # Re-evaluate other active documents in case this restored invoice collides
+    all_index = _get_existing_invoices_index()
+    for other_path in OUTPUT_DIR.glob("*.json"):
+        if other_path.stem == invoice_id:
+            continue
+        try:
+            o_data = json.loads(other_path.read_text(encoding="utf-8"))
+            o_res = ExtractionResult(**o_data)
+            if o_res.rejected:
+                continue
+            fresh = validate_invoice(
+                o_res.invoice,
+                existing_invoices=all_index,
+                current_id=other_path.stem,
+                current_mtime=other_path.stat().st_mtime if other_path.exists() else None,
+            )
+            if len(fresh) != len(o_res.validation_issues):
+                o_res.validation_issues = fresh
+                o_res.needs_review = any(i.severity == "error" for i in fresh)
+                other_path.write_text(o_res.model_dump_json(indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    return get_invoice_detail(invoice_id)
+
+
 @app.post("/api/invoices/{invoice_id}")
 def update_invoice(invoice_id: str, payload: dict[str, Any]):
     """
@@ -340,6 +468,9 @@ def update_invoice(invoice_id: str, payload: dict[str, Any]):
     existing_index = _get_existing_invoices_index(exclude_id=invoice_id)
     saved_result = save_correction(json_path, result, existing_invoices=existing_index)
     if force_approve:
+        saved_result.rejected = False
+        saved_result.rejection_reason = None
+        saved_result.rejected_at = None
         saved_result.needs_review = False
         saved_result.human_reviewed = True
         json_path.write_text(saved_result.model_dump_json(indent=2), encoding="utf-8")

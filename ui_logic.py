@@ -49,7 +49,7 @@ def load_results() -> list[tuple[Path | None, Path, ExtractionResult]]:
         except Exception as e:
             print(f"Error loading {json_path.name}: {e}")
 
-    # Build index of existing invoices for cross-document duplicate detection
+    # Build index of existing invoices for cross-document duplicate detection (excluding rejected)
     existing_index = [
         {
             "id": jp.stem,
@@ -61,12 +61,13 @@ def load_results() -> list[tuple[Path | None, Path, ExtractionResult]]:
             "mtime": jp.stat().st_mtime if jp.exists() else 0.0,
         }
         for sp, jp, r in raw_entries
+        if not getattr(r, "rejected", False)
     ]
 
     results = []
     for source_path, json_path, result in raw_entries:
-        # Dynamic re-validation: keep unreviewed files synchronized with engine rules
-        if not result.human_reviewed:
+        # Dynamic re-validation: keep unreviewed non-rejected files synchronized with engine rules
+        if not result.human_reviewed and not getattr(result, "rejected", False):
             fresh_issues = validate_invoice(
                 result.invoice,
                 existing_invoices=existing_index,
@@ -77,6 +78,14 @@ def load_results() -> list[tuple[Path | None, Path, ExtractionResult]]:
             if fresh_needs_review != result.needs_review or len(fresh_issues) != len(result.validation_issues):
                 result.validation_issues = fresh_issues
                 result.needs_review = fresh_needs_review
+                try:
+                    json_path.write_text(result.model_dump_json(indent=2), encoding="utf-8")
+                except Exception:
+                    pass
+        elif getattr(result, "rejected", False):
+            # Clean duplicate issues from already rejected invoices if any remained
+            if any(getattr(i, "check", None) == "duplicate_invoice" for i in result.validation_issues):
+                result.validation_issues = [i for i in result.validation_issues if getattr(i, "check", None) != "duplicate_invoice"]
                 try:
                     json_path.write_text(result.model_dump_json(indent=2), encoding="utf-8")
                 except Exception:
@@ -94,18 +103,22 @@ def compute_kpis(results: list[tuple[Path | None, Path, ExtractionResult]]) -> d
             "total_docs": 0,
             "needs_review": 0,
             "auto_approved": 0,
+            "rejected_count": 0,
             "stp_rate": 0.0,
             "total_spend_inr": 0.0,
             "total_spend_usd": 0.0,
         }
 
-    needs_review = sum(1 for _, _, r in results if r.needs_review)
-    auto_approved = total_docs - needs_review
-    stp_rate = (auto_approved / total_docs) * 100
+    rejected_count = sum(1 for _, _, r in results if getattr(r, "rejected", False))
+    needs_review = sum(1 for _, _, r in results if r.needs_review and not getattr(r, "rejected", False))
+    auto_approved = sum(1 for _, _, r in results if not r.needs_review and not getattr(r, "rejected", False))
+    stp_rate = ((total_docs - needs_review) / total_docs * 100) if total_docs > 0 else 0.0
 
     spend_inr = 0.0
     spend_usd = 0.0
     for _, _, r in results:
+        if getattr(r, "rejected", False):
+            continue  # Don't aggregate spend from rejected bills
         tot = r.invoice.total or 0.0
         curr = (r.invoice.currency or "INR").upper()
         if curr == "USD":
@@ -117,6 +130,7 @@ def compute_kpis(results: list[tuple[Path | None, Path, ExtractionResult]]) -> d
         "total_docs": total_docs,
         "needs_review": needs_review,
         "auto_approved": auto_approved,
+        "rejected_count": rejected_count,
         "stp_rate": round(stp_rate, 1),
         "total_spend_inr": spend_inr,
         "total_spend_usd": spend_usd,

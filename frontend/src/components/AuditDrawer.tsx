@@ -263,7 +263,26 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
           /* Review Tab */
           <>
             {/* 1. Mismatch / Attention Alerts */}
-            {invoice.humanized_issues && invoice.humanized_issues.length > 0 ? (
+            {invoice.rejected ? (
+              <div className="alert done" role="status" style={{ borderLeftColor: 'var(--err-fg)' }}>
+                <div className="alert-head">
+                  <span className="alert-icon" aria-hidden="true" style={{ color: 'var(--err-fg)' }}>
+                    <svg viewBox="0 0 16 16">
+                      <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeWidth="1.6" />
+                      <path d="M5.5 5.5l5 5M10.5 5.5l-5 5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                    </svg>
+                  </span>
+                  <div>
+                    <div className="alert-title" style={{ color: 'var(--err-fg)' }}>Invoice Rejected</div>
+                    <div className="alert-body">
+                      {invoice.rejection_reason
+                        ? `Reason: ${invoice.rejection_reason}`
+                        : 'This invoice was flagged and marked as rejected. It is excluded from accounts payable settlement and duplicate checking.'}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : invoice.humanized_issues && invoice.humanized_issues.length > 0 ? (
               <div style={{ display: 'grid', gap: 'var(--sp-3)' }}>
                 {invoice.humanized_issues.map((iss, idx) => (
                   <div key={idx} className="alert" role="alert">

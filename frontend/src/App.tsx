@@ -1,6 +1,14 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import type { KPIs, InvoiceSummaryItem, InvoiceDetailResponse } from './types';
-import { fetchMetrics, fetchInvoices, fetchInvoiceDetail, saveInvoiceCorrection, uploadInvoiceFile } from './api/client';
+import {
+  fetchMetrics,
+  fetchInvoices,
+  fetchInvoiceDetail,
+  saveInvoiceCorrection,
+  uploadInvoiceFile,
+  rejectInvoice,
+  restoreInvoice,
+} from './api/client';
 import { TopNav } from './components/TopNav';
 import { Queue } from './components/Queue';
 import { Viewer } from './components/Viewer';
@@ -21,6 +29,8 @@ export function App() {
   const [uploadFileName, setUploadFileName] = useState('');
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [showDuplicateConfirm, setShowDuplicateConfirm] = useState(false);
+  const [showRejectDialog, setShowRejectDialog] = useState(false);
+  const [rejectionReason, setRejectionReason] = useState('');
 
   // Sync theme with data-theme attribute on root
   useEffect(() => {
@@ -125,7 +135,7 @@ export function App() {
   };
 
   const handleApprove = async () => {
-    if (!currentInvoice) return;
+    if (!currentInvoice || currentInvoice.rejected) return;
     const hasDuplicateIssue = currentInvoice.humanized_issues?.some(
       (iss) => iss.check === 'duplicate_invoice'
     );
@@ -134,6 +144,34 @@ export function App() {
       return;
     }
     await executeApproval();
+  };
+
+  const executeRejection = async () => {
+    if (!currentInvoice) return;
+    try {
+      const updated = await rejectInvoice(currentInvoice.id, rejectionReason);
+      setCurrentInvoice(updated);
+      setShowRejectDialog(false);
+      setRejectionReason('');
+      showToast('Invoice marked as rejected');
+      await loadData();
+    } catch (e) {
+      console.error('Failed to reject invoice:', e);
+      showToast('Failed to reject invoice');
+    }
+  };
+
+  const handleRestore = async () => {
+    if (!currentInvoice) return;
+    try {
+      const updated = await restoreInvoice(currentInvoice.id);
+      setCurrentInvoice(updated);
+      showToast('Invoice restored to review queue');
+      await loadData();
+    } catch (e) {
+      console.error('Failed to restore invoice:', e);
+      showToast('Failed to restore invoice');
+    }
   };
 
   useEffect(() => {
@@ -150,7 +188,9 @@ export function App() {
         handlePrevDoc();
       } else if (e.key === 'a' || e.key === 'A') {
         e.preventDefault();
-        handleApprove();
+        if (currentInvoice && !currentInvoice.rejected && currentInvoice.needs_review) {
+          handleApprove();
+        }
       } else if (e.key === '/') {
         e.preventDefault();
         document.getElementById('search-input')?.focus();
@@ -306,7 +346,9 @@ export function App() {
               <div className="title-text">
                 <h2>
                   <span className="name">{vendorName}</span>
-                  {currentInvoice?.needs_review ? (
+                  {currentInvoice?.rejected ? (
+                    <span className="badge err" title={currentInvoice.rejection_reason || undefined}>Rejected</span>
+                  ) : currentInvoice?.needs_review ? (
                     <span className="badge warn">Action required</span>
                   ) : currentInvoice?.human_reviewed ? (
                     <span className="badge ok">Approved</span>
@@ -321,25 +363,65 @@ export function App() {
             </div>
 
             <div className="title-actions">
-              <span className={`action-hint ${currentInvoice?.needs_review ? 'warn' : ''}`} id="action-hint">
-                {currentInvoice?.needs_review ? 'Action required' : 'Ready to settle'}
-              </span>
-              <button
-                className="btn btn-secondary"
-                type="button"
-                id="reject-btn"
-                onClick={() => showToast('Invoice flagged for rejection')}
-              >
-                Reject
-              </button>
-              <button
-                className="btn btn-primary"
-                type="button"
-                id="approve-btn"
-                onClick={handleApprove}
-              >
-                Approve <kbd className="kbd-inverse">A</kbd>
-              </button>
+              {currentInvoice?.rejected ? (
+                <>
+                  <span className="action-hint warn">
+                    {currentInvoice.rejection_reason ? `Rejected: ${currentInvoice.rejection_reason}` : 'Rejected'}
+                  </span>
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    type="button"
+                    id="restore-btn"
+                    onClick={handleRestore}
+                    title="Undo rejection and restore this document to the active review queue"
+                  >
+                    Restore to queue
+                  </button>
+                </>
+              ) : currentInvoice?.human_reviewed || !currentInvoice?.needs_review ? (
+                <>
+                  <span className="action-hint" id="action-hint">
+                    {currentInvoice?.human_reviewed ? 'Approved for payment' : 'Passed statutory checks'}
+                  </span>
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    type="button"
+                    id="reject-btn"
+                    onClick={() => {
+                      setRejectionReason('');
+                      setShowRejectDialog(true);
+                    }}
+                    title="Accidentally approved? Reject this bill"
+                  >
+                    Reject
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span className="action-hint warn" id="action-hint">
+                    Action required
+                  </span>
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    type="button"
+                    id="reject-btn"
+                    onClick={() => {
+                      setRejectionReason('');
+                      setShowRejectDialog(true);
+                    }}
+                  >
+                    Reject
+                  </button>
+                  <button
+                    className="btn btn-primary btn-sm"
+                    type="button"
+                    id="approve-btn"
+                    onClick={handleApprove}
+                  >
+                    Approve <kbd className="kbd-inverse">A</kbd>
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </header>
@@ -389,6 +471,86 @@ export function App() {
                 onClick={executeApproval}
               >
                 Approve anyway
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Reject Invoice Modal */}
+      {showRejectDialog && currentInvoice && (
+        <div
+          className="dialog-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reject-dialog-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setShowRejectDialog(false);
+              setRejectionReason('');
+            }
+          }}
+        >
+          <div className="dialog-card">
+            <h3 id="reject-dialog-title" className="dialog-title">Reject invoice</h3>
+            <p className="dialog-body">
+              Reject <b>#{currentInvoice.invoice.invoice_number || currentInvoice.id}</b> from{' '}
+              <b>{currentInvoice.invoice.vendor_name || 'this vendor'}</b>.
+              You can optionally select or type a reason for the audit record:
+            </p>
+
+            {/* Quick Reason Chips (Optional) */}
+            <div className="reason-chips" role="group" aria-label="Quick rejection reasons">
+              {[
+                'Duplicate bill',
+                'Incorrect amounts',
+                'Unrecognized vendor',
+                'Missing statutory details',
+              ].map((reason) => (
+                <button
+                  key={reason}
+                  type="button"
+                  className={`chip ${rejectionReason === reason ? 'active' : ''}`}
+                  onClick={() => setRejectionReason(rejectionReason === reason ? '' : reason)}
+                >
+                  {reason}
+                </button>
+              ))}
+            </div>
+
+            {/* Optional Reason Text Field */}
+            <input
+              type="text"
+              className="dialog-input"
+              placeholder="Or add custom note (optional)..."
+              value={rejectionReason}
+              onChange={(e) => setRejectionReason(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  executeRejection();
+                }
+              }}
+            />
+
+            <div className="dialog-actions">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  setShowRejectDialog(false);
+                  setRejectionReason('');
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                style={{ background: 'var(--err-fg)', borderColor: 'transparent', color: '#fff' }}
+                onClick={executeRejection}
+              >
+                Reject invoice
               </button>
             </div>
           </div>

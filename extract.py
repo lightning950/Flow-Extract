@@ -93,6 +93,9 @@ class ExtractionResult(BaseModel):
     validation_issues: list[ValidationIssue]=[]
     model_used: Optional[str] = None
     human_reviewed: bool=False  
+    rejected: bool = False
+    rejection_reason: Optional[str] = None
+    rejected_at: Optional[str] = None  
 
 EXTRACTION_PROMPT = """You are extracting structured data from an invoice or receipt.
 
