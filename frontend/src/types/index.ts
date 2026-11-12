@@ -15,6 +15,7 @@ export interface HumanizedIssue {
   action_needed: string;
   severity: 'CRITICAL' | 'WARNING';
   raw_code: string;
+  match_id?: string;
 }
 
 export interface InvoiceData {
@@ -47,6 +48,7 @@ export interface InvoiceSummaryItem {
   human_reviewed: boolean;
   issues_count: number;
   source_type: string;
+  is_duplicate?: boolean;
 }
 
 export interface KPIs {

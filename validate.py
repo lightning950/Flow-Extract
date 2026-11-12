@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 import re
 from datetime import date, timedelta
-from typing import TYPE_CHECKING, Callable, Literal
+from typing import TYPE_CHECKING, Callable, Literal, Optional
 from dateutil import parser as date_parser
 from pydantic import BaseModel
 
@@ -44,6 +44,7 @@ class ValidationIssue(BaseModel):
     check: str
     severity: Literal["error", "warning"]
     message: str
+    match_id: Optional[str] = None
 
 
 def _close(a: float, b: float) -> bool:
@@ -536,6 +537,7 @@ def check_duplicate(
     invoice: Invoice,
     existing_invoices: list[Invoice | dict] | None = None,
     current_id: str | None = None,
+    current_mtime: float | None = None,
 ) -> list[ValidationIssue]:
     """
     Detects duplicate bills by matching normalized vendor name and invoice number.
@@ -570,6 +572,18 @@ def check_duplicate(
             _normalize_vendor_name(str(o_vendor)) == norm_vendor
             and _normalize_invoice_number(str(o_num)) == norm_num
         ):
+            # Directional check: the original invoice stays clean, only subsequent copies get flagged.
+            o_mtime = other.get("mtime") if isinstance(other, dict) else getattr(other, "mtime", None)
+            o_reviewed = other.get("human_reviewed") if isinstance(other, dict) else getattr(other, "human_reviewed", False)
+
+            if current_mtime is not None and o_mtime is not None:
+                if current_mtime < o_mtime and not o_reviewed:
+                    continue
+
+            if current_id and o_id:
+                if str(o_id).startswith(f"{current_id}_") and not o_reviewed:
+                    continue
+
             source_file = (
                 other.get("source_file")
                 if isinstance(other, dict)
@@ -580,6 +594,7 @@ def check_duplicate(
                     check="duplicate_invoice",
                     severity="error",
                     message=f"Invoice #{invoice.invoice_number} from {invoice.vendor_name} matches {source_file}.",
+                    match_id=str(o_id) if o_id else None,
                 )
             ]
 
@@ -604,11 +619,12 @@ def validate_invoice(
     invoice: Invoice,
     existing_invoices: list[Invoice | dict] | None = None,
     current_id: str | None = None,
+    current_mtime: float | None = None,
 ) -> list[ValidationIssue]:
     """Run every registered check and collect all issues."""
     issues: list[ValidationIssue] = []
     for check in CHECKS:
         issues.extend(check(invoice))
     if existing_invoices:
-        issues.extend(check_duplicate(invoice, existing_invoices, current_id=current_id))
+        issues.extend(check_duplicate(invoice, existing_invoices, current_id=current_id, current_mtime=current_mtime))
     return issues

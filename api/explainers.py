@@ -146,6 +146,7 @@ def humanize_issue(issue: ValidationIssue, invoice: Any) -> dict[str, str]:
         "action_needed": action,
         "raw_code": check,
         "field": getattr(issue, "field", "invoice"),
+        "match_id": getattr(issue, "match_id", None),
     }
 
 

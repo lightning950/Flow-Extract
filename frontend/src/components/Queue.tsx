@@ -221,7 +221,10 @@ export const Queue: React.FC<QueueProps> = ({
                   {inv.vendor_name || 'Unknown Vendor'}
                 </span>
                 <span className="row-amt">{formatMoney(inv.total, inv.currency)}</span>
-                <span className="row-ref">#{inv.invoice_number || 'UNKNOWN'}</span>
+                <span className="row-ref">
+                  #{inv.invoice_number || 'UNKNOWN'}
+                  {inv.is_duplicate && <span className="row-dup-tag"> · Duplicate</span>}
+                </span>
                 <span className="row-date">{inv.invoice_date || '—'}</span>
               </li>
             );

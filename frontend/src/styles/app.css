@@ -497,6 +497,11 @@ kbd {
   text-overflow: ellipsis;
   line-height: 1.2;
 }
+.row-dup-tag {
+  color: var(--warn-fg);
+  font-weight: 500;
+  font-size: 11px;
+}
 /* Right stack: amount (row 1) + date (row 2), right-aligned mono */
 .row-amt {
   font-family: var(--font-mono);

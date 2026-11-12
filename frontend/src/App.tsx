@@ -175,7 +175,16 @@ export function App() {
       const result = await uploadInvoiceFile(file);
       await loadData();
       setSelectedId(result.id);
-      showToast(`'${file.name}' extracted & audited successfully`);
+      const isDup = result.humanized_issues?.some(
+        (i) => i.check === 'duplicate_invoice' || i.category === 'DUPLICATE'
+      );
+      if (isDup) {
+        showToast(
+          `Duplicate detected: matches existing bill for ${result.invoice?.vendor_name || 'vendor'}`
+        );
+      } else {
+        showToast(`'${file.name}' extracted & audited successfully`);
+      }
     } catch (err: any) {
       console.error('Invoice upload failed:', err);
       let detail = 'Failed to extract invoice';
@@ -342,6 +351,7 @@ export function App() {
             invoice={currentInvoice}
             onUpdated={handleInvoiceUpdated}
             onSaveToast={() => showToast('Changes saved')}
+            onSelectInvoice={(id) => setSelectedId(id)}
           />
         </div>
       </section>

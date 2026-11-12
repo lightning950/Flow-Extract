@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import io
 import json
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -95,6 +96,7 @@ def list_invoices(
                 continue
 
         source_type = src_path.suffix.lower().replace(".", "") if src_path else "unknown"
+        is_duplicate = any(getattr(i, "check", None) == "duplicate_invoice" for i in res.validation_issues)
 
         items.append({
             "id": json_path.stem,
@@ -108,6 +110,7 @@ def list_invoices(
             "human_reviewed": res.human_reviewed,
             "issues_count": len(res.validation_issues),
             "source_type": source_type,
+            "is_duplicate": is_duplicate,
         })
 
     return items
@@ -125,12 +128,15 @@ def _get_existing_invoices_index(exclude_id: str | None = None) -> list[dict]:
             d = json.loads(p.read_text(encoding="utf-8"))
             inv = d.get("invoice", {})
             src = find_sample_file(p.stem)
+            mtime = p.stat().st_mtime if p.exists() else 0.0
             index.append({
                 "id": p.stem,
                 "source_file": src.name if src else p.stem,
                 "vendor_name": inv.get("vendor_name"),
                 "invoice_number": inv.get("invoice_number"),
                 "total": inv.get("total"),
+                "human_reviewed": d.get("human_reviewed", False),
+                "mtime": mtime,
             })
         except Exception:
             pass
@@ -155,7 +161,13 @@ def get_invoice_detail(invoice_id: str):
     # Dynamic re-validation if not human-reviewed
     if not res.human_reviewed:
         existing_index = _get_existing_invoices_index(exclude_id=invoice_id)
-        fresh_issues = validate_invoice(inv, existing_invoices=existing_index, current_id=invoice_id)
+        current_mtime = json_path.stat().st_mtime if json_path.exists() else None
+        fresh_issues = validate_invoice(
+            inv,
+            existing_invoices=existing_index,
+            current_id=invoice_id,
+            current_mtime=current_mtime,
+        )
         fresh_needs_review = any(i.severity == "error" for i in fresh_issues)
         if fresh_needs_review != res.needs_review or len(fresh_issues) != len(res.validation_issues):
             res.validation_issues = fresh_issues
@@ -280,6 +292,7 @@ async def upload_invoice(file: UploadFile = File(...)):
                 extraction_result.invoice,
                 existing_invoices=existing_index,
                 current_id=target_sample_path.stem,
+                current_mtime=time.time(),
             )
             extraction_result.needs_review = any(
                 i.severity == "error" for i in extraction_result.validation_issues

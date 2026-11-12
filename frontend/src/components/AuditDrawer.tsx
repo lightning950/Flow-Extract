@@ -14,12 +14,14 @@ interface AuditDrawerProps {
   invoice: InvoiceDetailResponse | null;
   onUpdated: (updated: InvoiceDetailResponse) => void;
   onSaveToast?: () => void;
+  onSelectInvoice?: (id: string) => void;
 }
 
 export const AuditDrawer: React.FC<AuditDrawerProps> = ({
   invoice,
   onUpdated,
   onSaveToast,
+  onSelectInvoice,
 }) => {
   const [tab, setTab] = useState<'review' | 'activity'>('review');
   const [formData, setFormData] = useState<Partial<InvoiceData>>({});
@@ -302,10 +304,20 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                       </div>
                     )}
 
-                    <div className="alert-actions">
+                    <div className="alert-actions" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 'var(--sp-2)' }}>
                       <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-2)' }}>
                         <b>Action needed:</b> {iss.action_needed}
                       </span>
+                      {iss.match_id && onSelectInvoice && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          style={{ marginLeft: 'auto', whiteSpace: 'nowrap' }}
+                          onClick={() => onSelectInvoice(iss.match_id!)}
+                        >
+                          View original
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))}

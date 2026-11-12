@@ -57,6 +57,8 @@ def load_results() -> list[tuple[Path | None, Path, ExtractionResult]]:
             "vendor_name": r.invoice.vendor_name,
             "invoice_number": r.invoice.invoice_number,
             "total": r.invoice.total,
+            "human_reviewed": r.human_reviewed,
+            "mtime": jp.stat().st_mtime if jp.exists() else 0.0,
         }
         for sp, jp, r in raw_entries
     ]
@@ -69,6 +71,7 @@ def load_results() -> list[tuple[Path | None, Path, ExtractionResult]]:
                 result.invoice,
                 existing_invoices=existing_index,
                 current_id=json_path.stem,
+                current_mtime=json_path.stat().st_mtime if json_path.exists() else None,
             )
             fresh_needs_review = any(i.severity == "error" for i in fresh_issues)
             if fresh_needs_review != result.needs_review or len(fresh_issues) != len(result.validation_issues):
