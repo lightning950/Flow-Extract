@@ -13,7 +13,7 @@ import { TopNav } from './components/TopNav';
 import { Queue } from './components/Queue';
 import { Viewer } from './components/Viewer';
 import { AuditDrawer } from './components/AuditDrawer';
-import { getInitials, getHue } from './utils/format';
+import { getInitials, getHue, formatDisplayDate } from './utils/format';
 
 export function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>('dark');
@@ -357,7 +357,7 @@ export function App() {
                   )}
                 </h2>
                 <div className="title-sub">
-                  #{invoiceNum} • {currentInvoice?.invoice?.invoice_date || '—'}
+                  #{invoiceNum} • {formatDisplayDate(currentInvoice?.invoice?.invoice_date)}
                 </div>
               </div>
             </div>

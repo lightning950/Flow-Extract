@@ -12,9 +12,11 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import time
+from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from google import genai
 from google.genai import types
 from dotenv import load_dotenv
@@ -22,6 +24,40 @@ from pydantic import BaseModel, ValidationError, model_validator
 from ingest import IngestedFile, ingest_all_samples
 from validate import ValidationIssue, validate_invoice
 load_dotenv()  # reads .env and sets os.environ from it
+
+# Configuration: Default assumption for ambiguous numeric dates (e.g. 03/04/2026)
+# Under Indian commercial accounting standard, day comes first (DD/MM/YYYY).
+DEFAULT_DATE_ASSUMPTION_DAY_FIRST = True
+
+
+def parse_invoice_date(raw_str: Optional[str], day_first: bool = DEFAULT_DATE_ASSUMPTION_DAY_FIRST) -> Optional[date]:
+    """
+    Parses a raw invoice date string into a calendar date object.
+    Strictly preserves ISO 8601 (YYYY-MM-DD) without day-first swapping.
+    Uses DD/MM/YYYY for ambiguous numeric dates (e.g. 02/06/2018 -> 2 June 2018).
+    Returns None if empty, unparseable, or implausible.
+    """
+    if not raw_str or not str(raw_str).strip():
+        return None
+    s = str(raw_str).strip()
+
+    # 1. ISO format check (YYYY-MM-DD or YYYY/MM/DD): year is first
+    iso_match = re.match(r"^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})(?:\s+.*)?$", s)
+    if iso_match:
+        try:
+            return date(int(iso_match.group(1)), int(iso_match.group(2)), int(iso_match.group(3)))
+        except ValueError:
+            return None
+
+    try:
+        from dateutil import parser as date_parser
+        dt = date_parser.parse(s, dayfirst=day_first)
+        d = dt.date()
+        if d.year < 2000 or d.year > 2035:
+            return None
+        return d
+    except Exception:
+        return None
 
 client = genai.Client(api_key=os.environ["GOOGLE_API_KEY"])
 # Tried in order. If one is overloaded or retired, we move to the next.
@@ -64,7 +100,8 @@ class Payment(BaseModel):
 
 class Invoice(BaseModel):
     vendor_name: Optional[str] = None
-    invoice_date: Optional[str] = None
+    invoice_date: Optional[date] = None
+    raw_invoice_date: Optional[str] = None
     invoice_number: Optional[str] = None
     currency: Optional[str] = None
     pricing_structure: Optional[str] = None
@@ -81,6 +118,21 @@ class Invoice(BaseModel):
     sgst: Optional[float] = None
     igst: Optional[float] = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_invoice_date(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            raw = data.get("invoice_date")
+            raw_orig = data.get("raw_invoice_date")
+            # Preserve original raw text if not already populated
+            if raw_orig is None and raw is not None:
+                data["raw_invoice_date"] = str(raw).strip() if str(raw).strip() else None
+
+            # Parse string date into date object
+            if isinstance(raw, str):
+                data["invoice_date"] = parse_invoice_date(raw)
+        return data
+
 class FieldConfidence(BaseModel):
     field: str
     confidence: str  # "high" | "medium" | "low"
@@ -95,7 +147,8 @@ class ExtractionResult(BaseModel):
     human_reviewed: bool=False  
     rejected: bool = False
     rejection_reason: Optional[str] = None
-    rejected_at: Optional[str] = None  
+    rejected_at: Optional[str] = None
+    imported_at: Optional[str] = None  
 
 EXTRACTION_PROMPT = """You are extracting structured data from an invoice or receipt.
 
@@ -281,6 +334,8 @@ def extract_invoice(ingested: IngestedFile) -> ExtractionResult | None:
     # correctly self-aggregate within one response. A dumb, deterministic
     # rule is 100% reliable where an LLM's self-summary isn't.
     result.model_used = model_used
+    if not result.imported_at:
+        result.imported_at = datetime.now(timezone.utc).isoformat()
     result.validation_issues = validate_invoice(result.invoice)
     has_low_confidence = any(fc.confidence == "low" for fc in result.field_confidences)
     has_validation_error = any(i.severity == "error" for i in result.validation_issues)

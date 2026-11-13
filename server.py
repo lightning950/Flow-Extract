@@ -14,6 +14,7 @@ from __future__ import annotations
 import io
 import json
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -110,12 +111,15 @@ def list_invoices(
 
         source_type = src_path.suffix.lower().replace(".", "") if src_path else "unknown"
         is_duplicate = False if is_rejected else any(getattr(i, "check", None) == "duplicate_invoice" for i in res.validation_issues)
+        inv_date_str = inv.invoice_date.isoformat() if hasattr(inv.invoice_date, "isoformat") else (str(inv.invoice_date) if inv.invoice_date else None)
 
         items.append({
             "id": json_path.stem,
             "vendor_name": inv.vendor_name or "Unknown Vendor",
             "invoice_number": inv.invoice_number or "—",
-            "invoice_date": inv.invoice_date or "—",
+            "invoice_date": inv_date_str,
+            "raw_invoice_date": getattr(inv, "raw_invoice_date", None),
+            "imported_at": getattr(res, "imported_at", None),
             "currency": (inv.currency or "INR").upper(),
             "total": inv.total or 0.0,
             "status": status,
@@ -241,6 +245,7 @@ def get_invoice_detail(invoice_id: str):
         "rejected": getattr(res, "rejected", False),
         "rejection_reason": getattr(res, "rejection_reason", None),
         "rejected_at": getattr(res, "rejected_at", None),
+        "imported_at": getattr(res, "imported_at", None),
         "model_used": res.model_used,
         "validation_issues": [i.model_dump() for i in res.validation_issues],
         "humanized_issues": humanized_issues,
@@ -318,6 +323,8 @@ async def upload_invoice(file: UploadFile = File(...)):
                 i.severity == "error" for i in extraction_result.validation_issues
             )
             extraction_result.human_reviewed = False
+            if not extraction_result.imported_at:
+                extraction_result.imported_at = datetime.now(timezone.utc).isoformat()
 
             # 4. Save to output/
             OUTPUT_DIR.mkdir(parents=True, exist_ok=True)

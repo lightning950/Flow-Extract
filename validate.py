@@ -444,28 +444,43 @@ def check_gst_consistency(invoice: Invoice) -> list[ValidationIssue]:
     return issues
 
 
+# Configuration: Default assumption for ambiguous numeric dates (e.g. 03/04/2026)
+# Under Indian commercial accounting standard, day comes first (DD/MM/YYYY).
+DEFAULT_DATE_ASSUMPTION_DAY_FIRST = True
+
+
 def check_date_sanity(invoice: Invoice) -> list[ValidationIssue]:
     """
     Ensures invoice_date is a valid calendar date.
     Tickets, hotel reservations, recurring utility bills, and advance invoices
     frequently have dates in the future (travel date, due date).
-    We only flag an issue if the date cannot be parsed or is in an implausible year (<2010 or >2035).
+    We flag an issue if the date string cannot be parsed, or is in an implausible year (<2000 or >2035).
     """
-    if not invoice.invoice_date:
+    raw_date = getattr(invoice, "raw_invoice_date", None)
+
+    # If raw_invoice_date was present but parsing failed (invoice_date is None), flag error
+    if invoice.invoice_date is None:
+        if raw_date is not None:
+            return [ValidationIssue(
+                check="date_sanity",
+                severity="error",
+                message=f"Invoice date '{raw_date}' cannot be parsed into a valid calendar date.",
+            )]
         return []
 
-    raw_date = str(invoice.invoice_date).strip()
-    try:
-        parsed_dt = date_parser.parse(raw_date, dayfirst=True)
-        inv_date = parsed_dt.date()
-    except (ValueError, OverflowError):
-        return [ValidationIssue(
-            check="date_sanity",
-            severity="error",
-            message=f"Invoice date '{invoice.invoice_date}' cannot be parsed into a valid calendar date.",
-        )]
+    inv_date = invoice.invoice_date
+    if isinstance(inv_date, str):
+        try:
+            from dateutil import parser as date_parser
+            inv_date = date_parser.parse(inv_date, dayfirst=DEFAULT_DATE_ASSUMPTION_DAY_FIRST).date()
+        except (ValueError, OverflowError):
+            return [ValidationIssue(
+                check="date_sanity",
+                severity="error",
+                message=f"Invoice date '{inv_date}' cannot be parsed into a valid calendar date.",
+            )]
 
-    if inv_date.year < 2010 or inv_date.year > 2035:
+    if hasattr(inv_date, "year") and (inv_date.year < 2000 or inv_date.year > 2035):
         return [ValidationIssue(
             check="date_sanity",
             severity="error",

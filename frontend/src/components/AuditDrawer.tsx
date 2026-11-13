@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import type { InvoiceDetailResponse, InvoiceData, LineItem } from '../types';
-import { formatMoney } from '../utils/format';
+import { formatMoney, formatDisplayDate } from '../utils/format';
 import { saveInvoiceCorrection } from '../api/client';
 
 interface ActivityEvent {
@@ -390,7 +390,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
 
                 <div className="prop">
                   <label htmlFor="p-date">Invoice date</label>
-                  <div className="prop-val">
+                  <div className="prop-val" style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
                     <input
                       id="p-date"
                       className="edit"
@@ -398,6 +398,11 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                       onChange={(e) => handleInputChange('invoice_date', e.target.value)}
                       placeholder="YYYY-MM-DD"
                     />
+                    {formData.invoice_date && (
+                      <span style={{ fontSize: '11px', color: 'var(--text-3)' }}>
+                        Formatted: <b>{formatDisplayDate(formData.invoice_date)}</b>
+                      </span>
+                    )}
                   </div>
                 </div>
 

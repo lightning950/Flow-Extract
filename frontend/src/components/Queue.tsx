@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import type { InvoiceSummaryItem } from '../types';
-import { formatMoney, parseInvoiceTimestamp } from '../utils/format';
+import { formatMoney, parseInvoiceTimestamp, formatDisplayDate } from '../utils/format';
 
 export type SortOption =
   | 'DATE_DESC'
@@ -314,7 +314,7 @@ export const Queue: React.FC<QueueProps> = ({
                     <span className="row-dup-tag"> · Duplicate</span>
                   ) : null}
                 </span>
-                <span className="row-date">{inv.invoice_date || '—'}</span>
+                <span className="row-date">{formatDisplayDate(inv.invoice_date)}</span>
               </li>
             );
           })

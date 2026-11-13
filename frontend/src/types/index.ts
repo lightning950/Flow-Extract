@@ -21,6 +21,7 @@ export interface HumanizedIssue {
 export interface InvoiceData {
   vendor_name?: string | null;
   invoice_date?: string | null;
+  raw_invoice_date?: string | null;
   invoice_number?: string | null;
   currency?: string | null;
   pricing_structure?: string | null;
@@ -40,7 +41,9 @@ export interface InvoiceSummaryItem {
   id: string;
   vendor_name: string;
   invoice_number: string;
-  invoice_date: string;
+  invoice_date?: string | null;
+  raw_invoice_date?: string | null;
+  imported_at?: string | null;
   currency: string;
   total: number | null;
   status: string;
@@ -75,6 +78,7 @@ export interface InvoiceDetailResponse {
   rejected?: boolean;
   rejection_reason?: string | null;
   rejected_at?: string | null;
+  imported_at?: string | null;
   model_used?: string | null;
   validation_issues: any[];
   humanized_issues: HumanizedIssue[];

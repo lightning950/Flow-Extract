@@ -24,9 +24,25 @@ export const formatMoney = (val: number | null | undefined, cur?: string | null)
   return `${isNeg ? '−' : ''}${symbol}${formatted}`;
 };
 
+const MONTH_NAMES = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+];
+
+export const formatDisplayDate = (dateStr?: string | null): string => {
+  if (!dateStr || dateStr.trim() === '—' || dateStr.trim() === '') return '—';
+  const ts = parseInvoiceTimestamp(dateStr);
+  if (!ts || isNaN(ts)) return dateStr;
+
+  const d = new Date(ts);
+  const day = d.getDate();
+  const month = MONTH_NAMES[d.getMonth()];
+  const year = d.getFullYear();
+  return `${day} ${month} ${year}`;
+};
+
 export const formatDate = (dateStr?: string | null): string => {
-  if (!dateStr) return '—';
-  return dateStr;
+  return formatDisplayDate(dateStr);
 };
 
 export const parseInvoiceTimestamp = (dateStr?: string | null): number => {
