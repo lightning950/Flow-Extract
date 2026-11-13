@@ -28,3 +28,34 @@ export const formatDate = (dateStr?: string | null): string => {
   if (!dateStr) return '—';
   return dateStr;
 };
+
+export const parseInvoiceTimestamp = (dateStr?: string | null): number => {
+  if (!dateStr || dateStr.trim() === '—' || dateStr.trim() === '') return 0;
+  const s = dateStr.trim();
+
+  // 1. Try standard ISO or locale date parse
+  const parsed = Date.parse(s);
+  if (!isNaN(parsed)) return parsed;
+
+  // 2. Try DD/MM/YYYY or DD-MM-YYYY (common in Indian and European receipts)
+  const dmyMatch = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+  if (dmyMatch) {
+    const day = parseInt(dmyMatch[1], 10);
+    const month = parseInt(dmyMatch[2], 10) - 1;
+    const year = parseInt(dmyMatch[3], 10);
+    const dt = new Date(year, month, day);
+    if (!isNaN(dt.getTime())) return dt.getTime();
+  }
+
+  // 3. Try YYYY/MM/DD or YYYY-MM-DD
+  const ymdMatch = s.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
+  if (ymdMatch) {
+    const year = parseInt(ymdMatch[1], 10);
+    const month = parseInt(ymdMatch[2], 10) - 1;
+    const day = parseInt(ymdMatch[3], 10);
+    const dt = new Date(year, month, day);
+    if (!isNaN(dt.getTime())) return dt.getTime();
+  }
+
+  return 0;
+};

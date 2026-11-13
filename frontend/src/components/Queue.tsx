@@ -1,6 +1,13 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import type { InvoiceSummaryItem } from '../types';
-import { formatMoney } from '../utils/format';
+import { formatMoney, parseInvoiceTimestamp } from '../utils/format';
+
+export type SortOption =
+  | 'DATE_DESC'
+  | 'DATE_ASC'
+  | 'AMOUNT_DESC'
+  | 'AMOUNT_ASC'
+  | 'VENDOR_ASC';
 
 interface QueueProps {
   invoices: InvoiceSummaryItem[];
@@ -30,6 +37,7 @@ export const Queue: React.FC<QueueProps> = ({
   onDismissError,
 }) => {
   const [search, setSearch] = useState('');
+  const [sortBy, setSortBy] = useState<SortOption>('DATE_DESC');
   const [isDragOver, setIsDragOver] = useState(false);
 
   const handleDragOver = (e: React.DragEvent) => {
@@ -65,6 +73,43 @@ export const Queue: React.FC<QueueProps> = ({
       item.id.toLowerCase().includes(q)
     );
   });
+
+  const sorted = useMemo(() => {
+    return [...filtered].sort((a, b) => {
+      if (sortBy === 'DATE_DESC') {
+        const timeA = parseInvoiceTimestamp(a.invoice_date);
+        const timeB = parseInvoiceTimestamp(b.invoice_date);
+        if (timeA !== timeB) return timeB - timeA;
+        return (a.vendor_name || '').localeCompare(b.vendor_name || '');
+      }
+      if (sortBy === 'DATE_ASC') {
+        const timeA = parseInvoiceTimestamp(a.invoice_date);
+        const timeB = parseInvoiceTimestamp(b.invoice_date);
+        if (timeA === 0 && timeB !== 0) return 1;
+        if (timeB === 0 && timeA !== 0) return -1;
+        if (timeA !== timeB) return timeA - timeB;
+        return (a.vendor_name || '').localeCompare(b.vendor_name || '');
+      }
+      if (sortBy === 'AMOUNT_DESC') {
+        const amtA = a.total ?? 0;
+        const amtB = b.total ?? 0;
+        if (amtA !== amtB) return amtB - amtA;
+        return (a.vendor_name || '').localeCompare(b.vendor_name || '');
+      }
+      if (sortBy === 'AMOUNT_ASC') {
+        const amtA = a.total ?? 0;
+        const amtB = b.total ?? 0;
+        if (amtA !== amtB) return amtA - amtB;
+        return (a.vendor_name || '').localeCompare(b.vendor_name || '');
+      }
+      if (sortBy === 'VENDOR_ASC') {
+        const vA = (a.vendor_name || '').toLowerCase();
+        const vB = (b.vendor_name || '').toLowerCase();
+        return vA.localeCompare(vB);
+      }
+      return 0;
+    });
+  }, [filtered, sortBy]);
 
   const needsReviewCount = invoices.filter((i) => i.needs_review && !i.rejected).length;
   const approvedCount = invoices.filter((i) => !i.needs_review && !i.rejected).length;
@@ -175,6 +220,29 @@ export const Queue: React.FC<QueueProps> = ({
         </div>
       )}
 
+      {/* Queue Filter & Sort Sub-bar */}
+      <div className="inbox-subbar" aria-label="Queue sorting controls">
+        <span className="inbox-subbar-count">
+          {sorted.length} {sorted.length === 1 ? 'document' : 'documents'}
+        </span>
+        <div className="inbox-sort-wrap">
+          <label htmlFor="inbox-sort-select" className="inbox-sort-label">Sort:</label>
+          <select
+            id="inbox-sort-select"
+            className="inbox-sort-select"
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as SortOption)}
+            aria-label="Sort queue by"
+          >
+            <option value="DATE_DESC">Date (Newest)</option>
+            <option value="DATE_ASC">Date (Oldest)</option>
+            <option value="AMOUNT_DESC">Amount (High to Low)</option>
+            <option value="AMOUNT_ASC">Amount (Low to High)</option>
+            <option value="VENDOR_ASC">Vendor (A → Z)</option>
+          </select>
+        </div>
+      </div>
+
       {/* Documents List */}
       <ul className="list" id="list" role="listbox" aria-label="Document list">
         {/* Real-time Optimistic Ingestion Row */}
@@ -195,13 +263,13 @@ export const Queue: React.FC<QueueProps> = ({
             <strong>Loading documents...</strong>
             Fetching records from pipeline.
           </li>
-        ) : filtered.length === 0 && !isUploading ? (
+        ) : sorted.length === 0 && !isUploading ? (
           <li className="empty">
             <strong>No matching invoices</strong>
             Try searching for a different vendor or reference number.
           </li>
         ) : (
-          filtered.map((inv) => {
+          sorted.map((inv) => {
             const isSelected = inv.id === selectedId;
 
             return (

@@ -441,6 +441,59 @@ kbd {
   box-shadow: var(--shadow-sm);
 }
 
+.inbox-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px var(--sp-3) 6px;
+  font-size: 11px;
+  color: var(--text-3);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  user-select: none;
+}
+.inbox-subbar-count {
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  color: var(--text-3);
+}
+.inbox-sort-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.inbox-sort-label {
+  color: var(--text-3);
+  font-size: 11px;
+}
+.inbox-sort-select {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  padding: 2px 4px;
+  outline: none;
+  font-family: inherit;
+  transition: color 0.12s, border-color 0.12s, background-color 0.12s;
+}
+.inbox-sort-select:hover {
+  color: var(--text);
+  background: var(--subtle);
+  border-color: var(--border);
+}
+.inbox-sort-select:focus {
+  border-color: var(--brand);
+  background: var(--surface);
+  color: var(--text);
+}
+.inbox-sort-select option {
+  background: var(--surface);
+  color: var(--text);
+}
+
 .list {
   flex: 1;
   overflow-y: auto;
