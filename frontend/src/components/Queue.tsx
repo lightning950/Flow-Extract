@@ -1,8 +1,18 @@
-import React, { useState, useMemo } from 'react';
-import type { InvoiceSummaryItem, FilterState } from '../types';
+import React, { useState, useMemo, useEffect } from 'react';
+import type { InvoiceSummaryItem, FilterState, InvoiceDetailResponse } from '../types';
 import { DEFAULT_FILTER_STATE } from '../types';
 import { formatMoney, parseInvoiceTimestamp, formatDisplayDate } from '../utils/format';
-import { FilterPopover, getActiveFilterCount, getDateRangeForPreset } from './FilterPopover';
+import { FilterPopover } from './FilterPopover';
+import { FilterChip } from './FilterChip';
+import {
+  filterInvoices,
+  filterStateToActiveFilters,
+  removeFieldFromFilterState,
+  getChipDataForField,
+  getRemovalSuggestions,
+  getDateRangeForPreset,
+  type RemovalSuggestion,
+} from '../utils/filterEngine';
 
 export type SortOption =
   | 'DATE_DESC'
@@ -54,6 +64,9 @@ interface QueueProps {
   uploadFileName?: string;
   uploadError?: string | null;
   onDismissError?: () => void;
+  onFilteredIdsChange?: (ids: Set<string>) => void;
+  targetDocToShow?: InvoiceDetailResponse | null;
+  onTargetDocHandled?: () => void;
 }
 
 export const Queue: React.FC<QueueProps> = ({
@@ -68,12 +81,17 @@ export const Queue: React.FC<QueueProps> = ({
   uploadFileName,
   uploadError,
   onDismissError,
+  onFilteredIdsChange,
+  targetDocToShow,
+  onTargetDocHandled,
 }) => {
   const [search, setSearch] = useState('');
   const [sortBy, setSortBy] = useState<SortOption>('DATE_DESC');
   const [isDragOver, setIsDragOver] = useState(false);
   const [activeFilters, setActiveFilters] = useState<FilterState>(DEFAULT_FILTER_STATE);
   const [isFilterOpen, setIsFilterOpen] = useState(false);
+  const [focusField, setFocusField] = useState<string | null>(null);
+  const [isFiltering, setIsFiltering] = useState(false);
 
   const availableCurrencies = useMemo(() => {
     const set = new Set<string>();
@@ -92,9 +110,48 @@ export const Queue: React.FC<QueueProps> = ({
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [invoices]);
 
-  const activeFilterCount = useMemo(() => {
-    return getActiveFilterCount(activeFilters);
+  const activeFiltersMap = useMemo(() => {
+    return filterStateToActiveFilters(activeFilters);
   }, [activeFilters]);
+
+  const chipItems = useMemo(() => {
+    return Object.entries(activeFiltersMap)
+      .map(([fieldKey, values]) => getChipDataForField(fieldKey, values))
+      .filter((c): c is NonNullable<typeof c> => Boolean(c));
+  }, [activeFiltersMap]);
+
+  // The "Filter" button badge shows the number of active fields (must equal chip count)
+  const activeFilterCount = chipItems.length;
+
+  const handleChipClick = (fieldKey: string) => {
+    setFocusField(fieldKey);
+    setIsFilterOpen(true);
+  };
+
+  const handleApplyFilters = (next: FilterState) => {
+    setIsFiltering(true);
+    setActiveFilters(next);
+    setTimeout(() => {
+      setIsFiltering(false);
+    }, 180);
+  };
+
+  const handleChipRemove = (fieldKey: string) => {
+    setIsFiltering(true);
+    setActiveFilters((prev) => removeFieldFromFilterState(prev, fieldKey));
+    setTimeout(() => {
+      setIsFiltering(false);
+    }, 180);
+  };
+
+  const handleClearAllFilters = () => {
+    setIsFiltering(true);
+    setActiveFilters(DEFAULT_FILTER_STATE);
+    setSearch('');
+    setTimeout(() => {
+      setIsFiltering(false);
+    }, 180);
+  };
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
@@ -117,75 +174,107 @@ export const Queue: React.FC<QueueProps> = ({
   };
 
   const filtered = useMemo(() => {
-    return invoices.filter((item) => {
-      // 1. Status Tab filter
-      if (filter === 'NEEDS_REVIEW' && (item.rejected || !item.needs_review)) return false;
-      if (filter === 'APPROVED' && (item.rejected || item.needs_review)) return false;
-      if (filter === 'REJECTED' && !item.rejected) return false;
+    return filterInvoices(
+      invoices,
+      filter,
+      activeFiltersMap,
+      search,
+      activeFilters.dateBasis
+    );
+  }, [invoices, filter, activeFiltersMap, search, activeFilters.dateBasis]);
 
-      // 2. Search query filter
-      if (search.trim()) {
-        const q = search.toLowerCase();
-        const vMatch = (item.vendor_name || '').toLowerCase().includes(q);
-        const nMatch = (item.invoice_number || '').toLowerCase().includes(q);
-        const idMatch = item.id.toLowerCase().includes(q);
-        if (!vMatch && !nMatch && !idMatch) return false;
+  useEffect(() => {
+    if (onFilteredIdsChange) {
+      onFilteredIdsChange(new Set(filtered.map((item) => item.id)));
+    }
+  }, [filtered, onFilteredIdsChange]);
+
+  const removalSuggestions = useMemo(() => {
+    if (filtered.length > 0 || isUploading) return [];
+    return getRemovalSuggestions(
+      invoices,
+      filter,
+      activeFiltersMap,
+      search,
+      activeFilters.dateBasis
+    );
+  }, [invoices, filter, activeFiltersMap, search, activeFilters.dateBasis, filtered.length, isUploading]);
+
+  const handleApplySuggestion = (s: RemovalSuggestion) => {
+    setIsFiltering(true);
+    if (s.kind === 'search') {
+      setSearch('');
+    } else if (s.kind === 'filter' && s.field) {
+      setActiveFilters((prev) => removeFieldFromFilterState(prev, s.field!));
+    }
+
+    setTimeout(() => {
+      setIsFiltering(false);
+      const firstRow = document.querySelector('.list .row') as HTMLElement | null;
+      if (firstRow) {
+        firstRow.focus();
+      } else {
+        const filterBtn = document.querySelector('.inbox-filter-btn') as HTMLElement | null;
+        filterBtn?.focus();
       }
+    }, 180);
+  };
 
-      // 3. Date range filter
-      let rangeStart = '';
-      let rangeEnd = '';
-      if (activeFilters.datePreset === 'custom') {
-        rangeStart = activeFilters.customStartDate;
-        rangeEnd = activeFilters.customEndDate;
-      } else if (activeFilters.datePreset !== 'all') {
-        const range = getDateRangeForPreset(activeFilters.datePreset);
-        if (range) {
-          rangeStart = range.start;
-          rangeEnd = range.end;
+  useEffect(() => {
+    if (!targetDocToShow) return;
+    const inv = targetDocToShow;
+    const invId = inv.id;
+    const invVendor = inv.invoice?.vendor_name || '';
+    const invNum = inv.invoice?.invoice_number || '';
+    const invCurr = (inv.invoice?.currency || 'INR').toUpperCase();
+    const invTotal = inv.invoice?.total ?? 0;
+    const invDate = inv.invoice?.invoice_date;
+
+    if (search.trim()) {
+      const q = search.trim().toLowerCase();
+      if (
+        !invVendor.toLowerCase().includes(q) &&
+        !invNum.toLowerCase().includes(q) &&
+        !invId.toLowerCase().includes(q)
+      ) {
+        setSearch('');
+      }
+    }
+
+    setActiveFilters((prev) => {
+      const next = { ...prev };
+      if (next.vendors.length > 0 && !next.vendors.includes(invVendor)) {
+        next.vendors = [];
+      }
+      if (next.currency !== 'ALL' && next.currency.toUpperCase() !== invCurr) {
+        next.currency = 'ALL';
+      }
+      if (next.minAmount.trim() !== '' && invTotal < parseFloat(next.minAmount)) {
+        next.minAmount = '';
+      }
+      if (next.maxAmount.trim() !== '' && invTotal > parseFloat(next.maxAmount)) {
+        next.maxAmount = '';
+      }
+      if (next.datePreset !== 'all') {
+        const range = getDateRangeForPreset(next.datePreset);
+        if (range && invDate) {
+          const iso = invDate.slice(0, 10);
+          if ((range.start && iso < range.start) || (range.end && iso > range.end)) {
+            next.datePreset = 'all';
+          }
         }
       }
-
-      if (rangeStart || rangeEnd) {
-        const rawDate = activeFilters.dateBasis === 'imported_at' ? item.imported_at : item.invoice_date;
-        if (!rawDate) return false;
-        const dateIso = rawDate.slice(0, 10);
-        if (rangeStart && dateIso < rangeStart) return false;
-        if (rangeEnd && dateIso > rangeEnd) return false;
-      }
-
-      // 4. Vendor filter
-      if (activeFilters.vendors.length > 0) {
-        if (!item.vendor_name || !activeFilters.vendors.includes(item.vendor_name)) {
-          return false;
-        }
-      }
-
-      // 5. Currency filter
-      if (activeFilters.currency !== 'ALL') {
-        const itemCurr = (item.currency || 'INR').toUpperCase();
-        if (itemCurr !== activeFilters.currency.toUpperCase()) {
-          return false;
-        }
-      }
-
-      // 6. Amount range filter
-      if (activeFilters.minAmount.trim() !== '') {
-        const min = parseFloat(activeFilters.minAmount);
-        if (!isNaN(min) && (item.total ?? 0) < min) {
-          return false;
-        }
-      }
-      if (activeFilters.maxAmount.trim() !== '') {
-        const max = parseFloat(activeFilters.maxAmount);
-        if (!isNaN(max) && (item.total ?? 0) > max) {
-          return false;
-        }
-      }
-
-      return true;
+      return next;
     });
-  }, [invoices, filter, search, activeFilters]);
+
+    onTargetDocHandled?.();
+
+    setTimeout(() => {
+      const targetRow = document.querySelector(`.list .row[data-id="${invId}"]`) as HTMLElement | null;
+      targetRow?.scrollIntoView({ block: 'nearest' });
+      targetRow?.focus();
+    }, 100);
+  }, [targetDocToShow, onTargetDocHandled, search]);
 
   const sorted = useMemo(() => {
     return [...filtered].sort((a, b) => {
@@ -279,6 +368,33 @@ export const Queue: React.FC<QueueProps> = ({
           <kbd>/</kbd>
         </label>
 
+        {/* Active Filter Chips */}
+        {chipItems.length > 0 && (
+          <div className="filter-chips-row" aria-label="Active filters">
+            {chipItems.map((chip) => (
+              <FilterChip
+                key={chip.fieldKey}
+                data={chip}
+                onRemove={handleChipRemove}
+                onClickField={handleChipClick}
+              />
+            ))}
+            {chipItems.length >= 2 && (
+              <>
+                <div className="filter-chips-divider" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="filter-chips-clear"
+                  onClick={handleClearAllFilters}
+                  aria-label="Clear all active filters"
+                >
+                  Clear
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
         {/* Balanced Segmented Tabs */}
         <div className="seg" role="tablist" aria-label="Filter invoices by status">
           <button
@@ -346,7 +462,13 @@ export const Queue: React.FC<QueueProps> = ({
       {/* Queue Filter & Sort Sub-bar */}
       <div className="inbox-subbar" aria-label="Queue sorting controls">
         <span className="inbox-subbar-count">
-          {sorted.length} {sorted.length === 1 ? 'document' : 'documents'}
+          {isFiltering ? (
+            <span className="filtering-badge-indicator">
+              <span className="pulse-mini" /> Updating...
+            </span>
+          ) : (
+            `${sorted.length} ${sorted.length === 1 ? 'document' : 'documents'}`
+          )}
         </span>
         <div className="inbox-sort-wrap">
           <label htmlFor="inbox-sort-select" className="inbox-sort-label">Sort:</label>
@@ -386,19 +508,29 @@ export const Queue: React.FC<QueueProps> = ({
             {activeFilterCount > 0 && <span className="filter-badge">{activeFilterCount}</span>}
           </button>
         </div>
+        {isFiltering && <div className="filter-progress-bar" aria-hidden="true" />}
         <FilterPopover
           isOpen={isFilterOpen}
-          onClose={() => setIsFilterOpen(false)}
+          onClose={() => {
+            setIsFilterOpen(false);
+            setFocusField(null);
+          }}
           filters={activeFilters}
-          onApply={(next) => setActiveFilters(next)}
-          onClear={() => setActiveFilters(DEFAULT_FILTER_STATE)}
+          onApply={handleApplyFilters}
+          onClear={handleClearAllFilters}
           availableVendors={availableVendors}
           availableCurrencies={availableCurrencies}
+          focusField={focusField}
         />
       </div>
 
       {/* Documents List */}
-      <ul className="list" id="list" role="listbox" aria-label="Document list">
+      <ul
+        className={`list ${isFiltering ? 'filtering-transition' : ''}`}
+        id="list"
+        role="listbox"
+        aria-label="Document list"
+      >
         {/* Real-time Optimistic Ingestion Row */}
         {isUploading && (
           <li className="row row-uploading" aria-disabled="true">
@@ -418,26 +550,54 @@ export const Queue: React.FC<QueueProps> = ({
             Fetching records from pipeline.
           </li>
         ) : sorted.length === 0 && !isUploading ? (
-          <li className="empty">
-            <strong>No matching invoices</strong>
-            {activeFilterCount > 0 || search.trim() ? (
+          <li className="empty-state-card" aria-live="polite">
+            <h3 className="empty-state-title">No invoices match</h3>
+            {removalSuggestions.length === 1 ? (
               <>
-                <span style={{ marginTop: '2px', color: 'var(--text-3)' }}>
-                  No documents match active filters or search terms.
-                </span>
-                <button
-                  type="button"
-                  className="link-btn-clear"
-                  onClick={() => {
-                    setSearch('');
-                    setActiveFilters(DEFAULT_FILTER_STATE);
-                  }}
-                >
-                  Clear filters
-                </button>
+                <p className="empty-state-desc">
+                  {removalSuggestions[0].label} is hiding everything else.
+                </p>
+                <div className="empty-state-actions">
+                  <button
+                    type="button"
+                    className="empty-suggestion-btn"
+                    onClick={() => handleApplySuggestion(removalSuggestions[0])}
+                  >
+                    Remove {removalSuggestions[0].valueLabel} to see {removalSuggestions[0].resultCount}
+                  </button>
+                </div>
+              </>
+            ) : removalSuggestions.length > 1 ? (
+              <>
+                <p className="empty-state-desc">These filters are hiding results:</p>
+                <div className="empty-state-actions">
+                  {removalSuggestions.map((s) => (
+                    <button
+                      key={s.label}
+                      type="button"
+                      className="empty-suggestion-btn"
+                      onClick={() => handleApplySuggestion(s)}
+                    >
+                      Remove {s.label} to see {s.resultCount}
+                    </button>
+                  ))}
+                </div>
+              </>
+            ) : activeFilterCount > 0 || search.trim() ? (
+              <>
+                <p className="empty-state-desc">Nothing matches this combination.</p>
+                <div className="empty-state-actions">
+                  <button
+                    type="button"
+                    className="empty-clear-all-btn"
+                    onClick={handleClearAllFilters}
+                  >
+                    Clear all filters
+                  </button>
+                </div>
               </>
             ) : (
-              <span>No invoices found in this view.</span>
+              <p className="empty-state-desc">No invoices found in this view.</p>
             )}
           </li>
         ) : (
@@ -447,6 +607,7 @@ export const Queue: React.FC<QueueProps> = ({
             return (
               <li
                 key={inv.id}
+                data-id={inv.id}
                 className="row"
                 role="option"
                 tabIndex={0}

@@ -25,9 +25,10 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from api.explainers import humanize_confidence_warning, humanize_issue
+from audit_log import append_event, get_events
 from extract import ExtractionResult, Invoice, extract_invoice
 from ingest import ingest_file, parse_eml_text
-from validate import validate_invoice
+from validate import validate_invoice, validate_invoice_detailed
 from ui_logic import (
     OUTPUT_DIR,
     SAMPLES_DIR,
@@ -313,12 +314,13 @@ async def upload_invoice(file: UploadFile = File(...)):
         # 3. Apply deterministic statutory validation
         try:
             existing_index = _get_existing_invoices_index(exclude_id=target_sample_path.stem)
-            extraction_result.validation_issues = validate_invoice(
+            issues, rule_results = validate_invoice_detailed(
                 extraction_result.invoice,
                 existing_invoices=existing_index,
                 current_id=target_sample_path.stem,
                 current_mtime=time.time(),
             )
+            extraction_result.validation_issues = issues
             extraction_result.needs_review = any(
                 i.severity == "error" for i in extraction_result.validation_issues
             )
@@ -330,6 +332,33 @@ async def upload_invoice(file: UploadFile = File(...)):
             OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
             json_path = OUTPUT_DIR / f"{target_sample_path.stem}.json"
             json_path.write_text(extraction_result.model_dump_json(indent=2), encoding="utf-8")
+
+            # 5. Record immutable audit events
+            try:
+                target_id = target_sample_path.stem
+                append_event(
+                    target_id,
+                    "received",
+                    actor="system",
+                    payload={"source_file": filename},
+                    ts=extraction_result.imported_at,
+                )
+                append_event(
+                    target_id,
+                    "extracted",
+                    actor="system",
+                    payload={"model_used": extraction_result.model_used},
+                    ts=extraction_result.imported_at,
+                )
+                append_event(
+                    target_id,
+                    "validated",
+                    actor="system",
+                    payload={"rules": rule_results, "issues_count": len(issues)},
+                    ts=extraction_result.imported_at,
+                )
+            except Exception as audit_err:
+                print(f"[Upload Warning] Audit event logging failed: {audit_err}")
 
             # Return full detail matching get_invoice_detail
             return get_invoice_detail(target_sample_path.stem)
@@ -372,6 +401,18 @@ def reject_invoice(invoice_id: str, body: RejectRequest = RejectRequest()):
     # Clear duplicate_invoice issues from this rejected document
     res.validation_issues = [i for i in res.validation_issues if getattr(i, "check", None) != "duplicate_invoice"]
     json_path.write_text(res.model_dump_json(indent=2), encoding="utf-8")
+
+    # Record immutable audit event
+    try:
+        append_event(
+            invoice_id,
+            "rejected",
+            actor="local user",
+            payload={"reason": res.rejection_reason},
+            ts=res.rejected_at,
+        )
+    except Exception as e:
+        print(f"[Audit Warning] Failed to log reject event: {e}")
 
     # Re-evaluate remaining invoices so their duplicate warning disappears if all copies are resolved
     existing_index = _get_existing_invoices_index(exclude_id=invoice_id)
@@ -417,7 +458,7 @@ def restore_invoice(invoice_id: str):
     res.human_reviewed = False
 
     existing_index = _get_existing_invoices_index(exclude_id=invoice_id)
-    fresh_issues = validate_invoice(
+    fresh_issues, fresh_rules = validate_invoice_detailed(
         res.invoice,
         existing_invoices=existing_index,
         current_id=invoice_id,
@@ -426,6 +467,23 @@ def restore_invoice(invoice_id: str):
     res.validation_issues = fresh_issues
     res.needs_review = any(i.severity == "error" for i in fresh_issues)
     json_path.write_text(res.model_dump_json(indent=2), encoding="utf-8")
+
+    # Record immutable audit events
+    try:
+        append_event(
+            invoice_id,
+            "restored",
+            actor="local user",
+            payload={},
+        )
+        append_event(
+            invoice_id,
+            "validated",
+            actor="system",
+            payload={"rules": fresh_rules, "issues_count": len(fresh_issues)},
+        )
+    except Exception as e:
+        print(f"[Audit Warning] Failed to log restore event: {e}")
 
     # Re-evaluate other active documents in case this restored invoice collides
     all_index = _get_existing_invoices_index()
@@ -481,6 +539,30 @@ def update_invoice(invoice_id: str, payload: dict[str, Any]):
         saved_result.needs_review = False
         saved_result.human_reviewed = True
         json_path.write_text(saved_result.model_dump_json(indent=2), encoding="utf-8")
+        try:
+            append_event(
+                invoice_id,
+                "approved",
+                actor="local user",
+                payload={},
+            )
+        except Exception as e:
+            print(f"[Audit Warning] Failed to log approve event: {e}")
+    else:
+        try:
+            _, update_rules = validate_invoice_detailed(
+                saved_result.invoice,
+                existing_invoices=existing_index,
+                current_id=invoice_id,
+            )
+            append_event(
+                invoice_id,
+                "validated",
+                actor="system",
+                payload={"rules": update_rules, "issues_count": len(saved_result.validation_issues)},
+            )
+        except Exception as e:
+            print(f"[Audit Warning] Failed to log update validated event: {e}")
 
     humanized_issues = [humanize_issue(i, saved_result.invoice) for i in saved_result.validation_issues]
 
@@ -491,6 +573,46 @@ def update_invoice(invoice_id: str, payload: dict[str, Any]):
         "invoice": saved_result.invoice.model_dump(),
         "humanized_issues": humanized_issues,
     }
+
+
+@app.get("/api/invoices/{invoice_id}/events")
+def get_invoice_events(invoice_id: str):
+    """
+    Returns the immutable audit event log for the invoice sorted by ts ascending.
+    """
+    json_path = OUTPUT_DIR / f"{invoice_id}.json"
+    if not json_path.exists():
+        raise HTTPException(status_code=404, detail="Invoice record not found")
+    return get_events(invoice_id)
+
+
+class NoteRequest(BaseModel):
+    text: str
+
+
+@app.post("/api/invoices/{invoice_id}/notes")
+def add_invoice_note(invoice_id: str, body: NoteRequest):
+    """
+    Appends an immutable audit note event to the invoice's audit log.
+    Trims whitespace, rejects empty notes, caps length at 2000 chars.
+    """
+    json_path = OUTPUT_DIR / f"{invoice_id}.json"
+    if not json_path.exists():
+        raise HTTPException(status_code=404, detail="Invoice record not found")
+
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Note text cannot be empty.")
+    if len(text) > 2000:
+        raise HTTPException(status_code=400, detail="Note text cannot exceed 2000 characters.")
+
+    event = append_event(
+        invoice_id=invoice_id,
+        event_type="note_added",
+        actor="local user",
+        payload={"text": text},
+    )
+    return event
 
 
 @app.get("/api/invoices/{invoice_id}/preview")

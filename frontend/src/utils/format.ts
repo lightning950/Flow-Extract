@@ -41,6 +41,36 @@ export const formatDisplayDate = (dateStr?: string | null): string => {
   return `${day} ${month} ${year}`;
 };
 
+export const formatDateTime = (dateStr?: string | null): string => {
+  if (!dateStr || dateStr.trim() === '' || dateStr.trim() === '—') return '—';
+  const d = new Date(dateStr);
+  if (isNaN(d.getTime())) return dateStr;
+
+  const day = d.getDate();
+  const month = MONTH_NAMES[d.getMonth()];
+  const year = d.getFullYear();
+  const hours = String(d.getHours()).padStart(2, '0');
+  const minutes = String(d.getMinutes()).padStart(2, '0');
+  return `${day} ${month} ${year}, ${hours}:${minutes}`;
+};
+
+export const formatRelativeTime = (dateStr?: string | null): string => {
+  if (!dateStr) return '';
+  const d = new Date(dateStr);
+  if (isNaN(d.getTime())) return '';
+
+  const now = Date.now();
+  const diffSec = Math.floor((now - d.getTime()) / 1000);
+  if (diffSec < 60) return 'just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return `${diffHours}h ago`;
+  const diffDays = Math.floor(diffHours / 24);
+  if (diffDays < 30) return `${diffDays}d ago`;
+  return formatDisplayDate(dateStr);
+};
+
 export const formatDate = (dateStr?: string | null): string => {
   return formatDisplayDate(dateStr);
 };

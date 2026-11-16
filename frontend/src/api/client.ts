@@ -1,5 +1,5 @@
 import axios from 'axios';
-import type { KPIs, InvoiceSummaryItem, InvoiceDetailResponse, InvoiceData } from '../types';
+import type { KPIs, InvoiceSummaryItem, InvoiceDetailResponse, InvoiceData, AuditEvent } from '../types';
 
 const api = axios.create({
   baseURL: '/api',
@@ -25,6 +25,16 @@ export const fetchInvoices = async (filterStatus?: string, search?: string): Pro
 
 export const fetchInvoiceDetail = async (id: string): Promise<InvoiceDetailResponse> => {
   const { data } = await api.get<InvoiceDetailResponse>(`/invoices/${id}`);
+  return data;
+};
+
+export const fetchInvoiceEvents = async (id: string): Promise<AuditEvent[]> => {
+  const { data } = await api.get<AuditEvent[]>(`/invoices/${id}/events`);
+  return data;
+};
+
+export const addInvoiceNote = async (id: string, text: string): Promise<AuditEvent> => {
+  const { data } = await api.post<AuditEvent>(`/invoices/${id}/notes`, { text });
   return data;
 };
 

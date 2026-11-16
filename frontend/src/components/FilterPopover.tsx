@@ -10,6 +10,7 @@ interface FilterPopoverProps {
   onClear: () => void;
   availableVendors: string[];
   availableCurrencies: string[];
+  focusField?: string | null;
 }
 
 export function getDateRangeForPreset(preset: DatePreset): { start: string; end: string } | null {
@@ -66,18 +67,62 @@ export const FilterPopover: React.FC<FilterPopoverProps> = ({
   onClear,
   availableVendors,
   availableCurrencies,
+  focusField,
 }) => {
   const popoverRef = useRef<HTMLDivElement>(null);
+  const vendorInputRef = useRef<HTMLInputElement>(null);
+  const currencySelectRef = useRef<HTMLSelectElement>(null);
+  const dateSelectRef = useRef<HTMLSelectElement>(null);
+  const amountInputRef = useRef<HTMLInputElement>(null);
+
   const [draft, setDraft] = useState<FilterState>(filters);
   const [vendorSearch, setVendorSearch] = useState('');
+  const [placement, setPlacement] = useState<'bottom' | 'top'>('bottom');
+  const [maxHeightStyle, setMaxHeightStyle] = useState<number>(440);
+
+  // Position and clamp height based on available viewport space
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const updatePosition = () => {
+      if (!popoverRef.current) return;
+      const parent = popoverRef.current.parentElement;
+      if (!parent) return;
+
+      const rect = parent.getBoundingClientRect();
+      const viewportHeight = window.innerHeight;
+      const spaceBelow = viewportHeight - rect.bottom - 16;
+      const spaceAbove = rect.top - 16;
+
+      if (spaceBelow < 280 && spaceAbove > spaceBelow) {
+        setPlacement('top');
+        setMaxHeightStyle(Math.max(200, Math.min(460, Math.floor(spaceAbove))));
+      } else {
+        setPlacement('bottom');
+        setMaxHeightStyle(Math.max(200, Math.min(460, Math.floor(spaceBelow))));
+      }
+    };
+
+    updatePosition();
+    window.addEventListener('resize', updatePosition);
+    return () => window.removeEventListener('resize', updatePosition);
+  }, [isOpen]);
 
   // Sync draft state whenever popover opens
   useEffect(() => {
     if (isOpen) {
       setDraft(filters);
       setVendorSearch('');
+      if (focusField) {
+        setTimeout(() => {
+          if (focusField === 'vendor') vendorInputRef.current?.focus();
+          else if (focusField === 'currency') currencySelectRef.current?.focus();
+          else if (focusField === 'date') dateSelectRef.current?.focus();
+          else if (focusField === 'amount') amountInputRef.current?.focus();
+        }, 60);
+      }
     }
-  }, [isOpen, filters]);
+  }, [isOpen, filters, focusField]);
 
   // Handle outside click & Esc key
   useEffect(() => {
@@ -137,8 +182,9 @@ export const FilterPopover: React.FC<FilterPopoverProps> = ({
 
   return (
     <div
-      className="filter-popover"
+      className={`filter-popover placement-${placement}`}
       ref={popoverRef}
+      style={{ maxHeight: `${maxHeightStyle}px` }}
       role="dialog"
       aria-label="Filter invoices"
       aria-modal="true"
@@ -181,6 +227,7 @@ export const FilterPopover: React.FC<FilterPopoverProps> = ({
         <div className="filter-group">
           <label className="filter-group-label">Date Range</label>
           <select
+            ref={dateSelectRef}
             className="filter-select"
             value={draft.datePreset}
             onChange={(e) => setDraft((p) => ({ ...p, datePreset: e.target.value as DatePreset }))}
@@ -224,6 +271,7 @@ export const FilterPopover: React.FC<FilterPopoverProps> = ({
             )}
           </div>
           <input
+            ref={vendorInputRef}
             type="search"
             className="filter-input filter-vendor-search"
             placeholder="Search vendors..."
@@ -266,6 +314,7 @@ export const FilterPopover: React.FC<FilterPopoverProps> = ({
         <div className="filter-group">
           <label className="filter-group-label">Currency</label>
           <select
+            ref={currencySelectRef}
             className="filter-select"
             value={draft.currency}
             onChange={(e) => setDraft((p) => ({ ...p, currency: e.target.value }))}
@@ -284,6 +333,7 @@ export const FilterPopover: React.FC<FilterPopoverProps> = ({
           <label className="filter-group-label">Amount Range</label>
           <div className="filter-inputs-row">
             <input
+              ref={amountInputRef}
               type="number"
               className="filter-input"
               placeholder="Min"
@@ -311,7 +361,7 @@ export const FilterPopover: React.FC<FilterPopoverProps> = ({
           Clear all
         </button>
         <button type="button" className="filter-apply-btn" onClick={handleApply}>
-          Apply
+          Apply changes
         </button>
       </div>
     </div>

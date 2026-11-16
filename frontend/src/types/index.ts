@@ -85,6 +85,40 @@ export interface InvoiceDetailResponse {
   confidence_notes: any[];
 }
 
+export type AuditEventType =
+  | 'received'
+  | 'extracted'
+  | 'validated'
+  | 'rejected'
+  | 'restored'
+  | 'approved'
+  | 'note_added';
+
+export interface AuditRuleResult {
+  rule_id: string;
+  passed: boolean;
+  message: string;
+}
+
+export interface AuditEvent {
+  id: string;
+  invoice_id: string;
+  type: AuditEventType;
+  ts: string;
+  actor: 'system' | 'local user';
+  payload: {
+    source_file?: string;
+    model_used?: string;
+    fallbacks_tried?: number;
+    rules?: AuditRuleResult[];
+    issues_count?: number;
+    reason?: string | null;
+    text?: string;
+    backfilled?: boolean;
+    [key: string]: any;
+  };
+}
+
 export type DateBasis = 'invoice_date' | 'imported_at';
 export type DatePreset = 'all' | 'this_month' | 'last_month' | 'last_3_months' | 'custom';
 

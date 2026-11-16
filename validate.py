@@ -637,9 +637,54 @@ def validate_invoice(
     current_mtime: float | None = None,
 ) -> list[ValidationIssue]:
     """Run every registered check and collect all issues."""
-    issues: list[ValidationIssue] = []
-    for check in CHECKS:
-        issues.extend(check(invoice))
-    if existing_invoices:
-        issues.extend(check_duplicate(invoice, existing_invoices, current_id=current_id, current_mtime=current_mtime))
+    issues, _ = validate_invoice_detailed(
+        invoice,
+        existing_invoices=existing_invoices,
+        current_id=current_id,
+        current_mtime=current_mtime,
+    )
     return issues
+
+
+def validate_invoice_detailed(
+    invoice: Invoice,
+    existing_invoices: list[Invoice | dict] | None = None,
+    current_id: str | None = None,
+    current_mtime: float | None = None,
+) -> tuple[list[ValidationIssue], list[dict[str, Any]]]:
+    """
+    Run every registered check and collect both the issues and per-rule results:
+    [{rule_id, passed, message}].
+    """
+    issues: list[ValidationIssue] = []
+    rule_results: list[dict[str, Any]] = []
+
+    for check in CHECKS:
+        rule_id = check.__name__
+        check_issues = check(invoice)
+        passed = len(check_issues) == 0
+        message = "Passed validation check" if passed else "; ".join(i.message for i in check_issues)
+        rule_results.append({
+            "rule_id": rule_id,
+            "passed": passed,
+            "message": message,
+        })
+        issues.extend(check_issues)
+
+    if existing_invoices is not None:
+        dup_issues = check_duplicate(
+            invoice,
+            existing_invoices,
+            current_id=current_id,
+            current_mtime=current_mtime,
+        )
+        passed_dup = len(dup_issues) == 0
+        message_dup = "No duplicate detected" if passed_dup else "; ".join(i.message for i in dup_issues)
+        rule_results.append({
+            "rule_id": "check_duplicate",
+            "passed": passed_dup,
+            "message": message_dup,
+        })
+        issues.extend(dup_issues)
+
+    return issues, rule_results

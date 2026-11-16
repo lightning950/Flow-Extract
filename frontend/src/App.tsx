@@ -31,6 +31,8 @@ export function App() {
   const [showDuplicateConfirm, setShowDuplicateConfirm] = useState(false);
   const [showRejectDialog, setShowRejectDialog] = useState(false);
   const [rejectionReason, setRejectionReason] = useState('');
+  const [filteredIds, setFilteredIds] = useState<Set<string> | null>(null);
+  const [targetDocToShow, setTargetDocToShow] = useState<InvoiceDetailResponse | null>(null);
 
   // Sync theme with data-theme attribute on root
   useEffect(() => {
@@ -250,6 +252,24 @@ export function App() {
   const vendorName = currentInvoice?.invoice?.vendor_name || 'Document Detail';
   const invoiceNum = currentInvoice?.invoice?.invoice_number || 'UNKNOWN';
 
+  const isSelectedDocHidden = Boolean(
+    selectedId && filteredIds && !filteredIds.has(selectedId)
+  );
+
+  const handleShowInList = () => {
+    if (!currentInvoice) return;
+
+    if (filter === 'NEEDS_REVIEW' && (currentInvoice.rejected || !currentInvoice.needs_review)) {
+      setFilter('ALL');
+    } else if (filter === 'APPROVED' && (currentInvoice.rejected || currentInvoice.needs_review)) {
+      setFilter('ALL');
+    } else if (filter === 'REJECTED' && !currentInvoice.rejected) {
+      setFilter('ALL');
+    }
+
+    setTargetDocToShow(currentInvoice);
+  };
+
   return (
     <div className="app-shell" id="app">
       {/* Unified Executive Top Navigation Bar */}
@@ -278,6 +298,9 @@ export function App() {
           uploadFileName={uploadFileName}
           uploadError={uploadError}
           onDismissError={() => setUploadError(null)}
+          onFilteredIdsChange={setFilteredIds}
+          targetDocToShow={targetDocToShow}
+          onTargetDocHandled={() => setTargetDocToShow(null)}
         />
 
         {/* Column 2: Document & Extracted Data Detail */}
@@ -358,6 +381,19 @@ export function App() {
                 </h2>
                 <div className="title-sub">
                   #{invoiceNum} • {formatDisplayDate(currentInvoice?.invoice?.invoice_date)}
+                  {isSelectedDocHidden && (
+                    <span className="hidden-doc-pill">
+                      <span>Hidden by current filters</span>
+                      <button
+                        type="button"
+                        className="hidden-doc-btn"
+                        onClick={handleShowInList}
+                        aria-label="Relax filters and reveal this document in invoice queue"
+                      >
+                        Show in list
+                      </button>
+                    </span>
+                  )}
                 </div>
               </div>
             </div>

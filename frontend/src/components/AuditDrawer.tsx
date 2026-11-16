@@ -1,14 +1,39 @@
 import React, { useState, useEffect } from 'react';
-import type { InvoiceDetailResponse, InvoiceData, LineItem } from '../types';
-import { formatMoney, formatDisplayDate } from '../utils/format';
-import { saveInvoiceCorrection } from '../api/client';
+import type { InvoiceDetailResponse, InvoiceData, LineItem, AuditEvent } from '../types';
+import { formatMoney, formatDisplayDate, formatDateTime, formatRelativeTime } from '../utils/format';
+import { saveInvoiceCorrection, fetchInvoiceEvents, addInvoiceNote } from '../api/client';
 
-interface ActivityEvent {
-  icon: string;
-  tone?: string;
-  text: string;
-  time: string;
-}
+const CopyFilenameButton: React.FC<{ text: string }> = ({ text }) => {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    navigator.clipboard.writeText(text);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  return (
+    <button
+      type="button"
+      className="btn-copy-filename"
+      onClick={handleCopy}
+      title={copied ? 'Copied to clipboard' : 'Copy full filename'}
+      aria-label="Copy full filename"
+    >
+      {copied ? (
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="var(--ok-fg)" strokeWidth="2">
+          <path d="M3.5 8.5l3 3 6-7" />
+        </svg>
+      ) : (
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.5">
+          <rect x="5" y="5" width="8" height="8" rx="1.5" />
+          <path d="M3 11V3a1 1 0 011-1h8" />
+        </svg>
+      )}
+    </button>
+  );
+};
 
 interface AuditDrawerProps {
   invoice: InvoiceDetailResponse | null;
@@ -28,7 +53,11 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
   const [lineItems, setLineItems] = useState<LineItem[]>([]);
   const [isSaving, setIsSaving] = useState(false);
   const [commentText, setCommentText] = useState('');
-  const [localActivity, setLocalActivity] = useState<ActivityEvent[]>([]);
+  const [events, setEvents] = useState<AuditEvent[]>([]);
+  const [eventsLoading, setEventsLoading] = useState(false);
+  const [eventsError, setEventsError] = useState<string | null>(null);
+  const [isPostingNote, setIsPostingNote] = useState(false);
+  const [noteError, setNoteError] = useState<string | null>(null);
 
   useEffect(() => {
     if (invoice && invoice.invoice) {
@@ -50,48 +79,42 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
         total: inv.total,
       });
       setLineItems(inv.line_items ? [...inv.line_items] : []);
-
-      // Seed initial activity timeline
-      const evs: ActivityEvent[] = [
-        {
-          icon: 'mail',
-          text: `Received <b>${invoice.source_file || invoice.id}</b> via pipeline ingestion`,
-          time: 'Today, 14:20',
-        },
-        {
-          icon: 'spark',
-          text: `Extracted structured entities by <b>${invoice.model_used || 'gemini-3.5-flash-lite'}</b>`,
-          time: 'Today, 14:21',
-        },
-      ];
-      if (invoice.humanized_issues && invoice.humanized_issues.length > 0) {
-        invoice.humanized_issues.forEach((iss) => {
-          evs.push({
-            icon: 'warn',
-            tone: 'warn',
-            text: `Flagged: <b>${iss.title}</b>`,
-            time: 'Today, 14:21',
-          });
-        });
-      } else {
-        evs.push({
-          icon: 'check',
-          tone: 'ok',
-          text: 'Passed all statutory and arithmetic validation rules',
-          time: 'Today, 14:21',
-        });
-      }
-      if (invoice.human_reviewed) {
-        evs.push({
-          icon: 'check',
-          tone: 'ok',
-          text: '<b>Reviewer</b> verified and approved document',
-          time: 'Just now',
-        });
-      }
-      setLocalActivity(evs);
     }
   }, [invoice]);
+
+  // Fetch audit events strictly from backend endpoint with race-condition prevention
+  useEffect(() => {
+    if (!invoice?.id) {
+      setEvents([]);
+      setEventsLoading(false);
+      setEventsError(null);
+      return;
+    }
+
+    let active = true;
+    setEventsLoading(true);
+    setEventsError(null);
+    setEvents([]); // Immediately clear previous invoice events
+
+    fetchInvoiceEvents(invoice.id)
+      .then((data) => {
+        if (active) {
+          setEvents(data);
+          setEventsLoading(false);
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          console.error('Failed to load audit events:', err);
+          setEventsError('Failed to load audit history.');
+          setEventsLoading(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [invoice?.id]);
 
   if (!invoice) {
     return (
@@ -155,17 +178,181 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
     }
   };
 
-  const handleAddComment = () => {
-    if (!commentText.trim()) return;
-    setLocalActivity([
-      ...localActivity,
-      {
-        icon: 'pen',
-        text: `<b>Note:</b> ${commentText.trim()}`,
-        time: 'Just now',
-      },
-    ]);
-    setCommentText('');
+  const handleAddComment = async () => {
+    if (!commentText.trim() || !invoice?.id || isPostingNote) return;
+    const text = commentText.trim();
+    if (text.length > 2000) {
+      setNoteError('Note text cannot exceed 2000 characters.');
+      return;
+    }
+    setIsPostingNote(true);
+    setNoteError(null);
+    try {
+      const newEvent = await addInvoiceNote(invoice.id, text);
+      setEvents((prev) => [...prev, newEvent]);
+      setCommentText('');
+    } catch (err: any) {
+      console.error('Failed to post audit note:', err);
+      setNoteError(err?.response?.data?.detail || 'Failed to post audit note.');
+    } finally {
+      setIsPostingNote(false);
+    }
+  };
+
+  const renderEventDetails = (ev: AuditEvent) => {
+    const timeStr = formatDateTime(ev.ts);
+    const relStr = formatRelativeTime(ev.ts);
+    const fileName = ev.payload.source_file || invoice.source_file || ev.invoice_id;
+
+    switch (ev.type) {
+      case 'received':
+        return {
+          icon: 'mail',
+          tone: '',
+          content: (
+            <span>
+              Received <strong>{fileName}</strong>
+              <CopyFilenameButton text={fileName} /> via pipeline ingestion
+            </span>
+          ),
+          time: timeStr,
+          relativeTime: relStr,
+        };
+
+      case 'extracted':
+        return {
+          icon: 'spark',
+          tone: '',
+          content: (
+            <span>
+              Extracted structured entities by <strong>{ev.payload.model_used || 'Gemini model'}</strong>
+              {ev.payload.fallbacks_tried ? (
+                <span style={{ color: 'var(--text-3)', fontSize: 'var(--fs-xs)' }}>
+                  {' '}({ev.payload.fallbacks_tried} fallback attempts)
+                </span>
+              ) : null}
+            </span>
+          ),
+          time: timeStr,
+          relativeTime: relStr,
+        };
+
+      case 'validated': {
+        const rules = ev.payload.rules;
+        if (!rules || rules.length === 0) {
+          return {
+            icon: 'check',
+            tone: '',
+            content: (
+              <span style={{ color: 'var(--text-3)' }}>
+                Validation details weren't recorded for this invoice.
+              </span>
+            ),
+            time: timeStr,
+            relativeTime: relStr,
+          };
+        }
+        const failures = rules.filter((r) => !r.passed);
+        if (failures.length === 0) {
+          return {
+            icon: 'check',
+            tone: 'ok',
+            content: (
+              <span>
+                Passed all statutory and arithmetic validation rules ({rules.length} checks)
+              </span>
+            ),
+            time: timeStr,
+            relativeTime: relStr,
+          };
+        }
+        return {
+          icon: 'warn',
+          tone: 'warn',
+          content: (
+            <div>
+              <div><strong>Validation flagged {failures.length} {failures.length === 1 ? 'issue' : 'issues'}:</strong></div>
+              <ul style={{ margin: '4px 0 0 0', paddingLeft: '18px', fontSize: 'var(--fs-xs)', color: 'var(--text-2)' }}>
+                {failures.map((f, idx) => (
+                  <li key={idx} style={{ marginTop: '2px' }}>
+                    <strong>{f.rule_id}:</strong> {f.message}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ),
+          time: timeStr,
+          relativeTime: relStr,
+        };
+      }
+
+      case 'rejected':
+        return {
+          icon: 'err',
+          tone: 'err',
+          content: (
+            <span>
+              <strong>Rejected:</strong> {ev.payload.reason ? ev.payload.reason : 'No reason specified'}
+            </span>
+          ),
+          time: timeStr,
+          relativeTime: relStr,
+        };
+
+      case 'restored':
+        return {
+          icon: 'check',
+          tone: '',
+          content: (
+            <span>Restored to active review queue from rejected state</span>
+          ),
+          time: timeStr,
+          relativeTime: relStr,
+        };
+
+      case 'approved':
+        return {
+          icon: 'check',
+          tone: 'ok',
+          content: (
+            <span>
+              <strong>Reviewer</strong> verified and approved document
+            </span>
+          ),
+          time: timeStr,
+          relativeTime: relStr,
+        };
+
+      case 'note_added':
+        return {
+          icon: 'pen',
+          tone: 'note',
+          content: (
+            <div>
+              <div style={{ fontWeight: 600, marginBottom: '2px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <span>Audit Note</span>
+                <span style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-3)', fontWeight: 'normal' }}>
+                  ({ev.actor})
+                </span>
+              </div>
+              <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: 'var(--text)' }}>
+                {ev.payload.text}
+              </div>
+            </div>
+          ),
+          time: timeStr,
+          relativeTime: relStr,
+        };
+
+      default:
+        return {
+          icon: 'spark',
+          tone: '',
+          content: <span>Recorded {ev.type} event</span>,
+          time: timeStr,
+          relativeTime: relStr,
+        };
+    }
   };
 
   const lineItemsSum = lineItems.reduce((acc, it) => acc + (Number(it.total) || 0), 0);
@@ -201,60 +388,96 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
         {tab === 'activity' ? (
           /* Activity Timeline */
           <div style={{ display: 'grid', gap: 'var(--sp-6)' }}>
-            <div className="timeline">
-              {localActivity.map((ev, idx) => (
-                <div key={idx} className={`ev ${ev.tone || ''}`}>
-                  <span className="ev-icon">
-                    {ev.icon === 'mail' && (
-                      <svg viewBox="0 0 16 16" aria-hidden="true">
-                        <rect x="2" y="3.5" width="12" height="9" rx="1.5" fill="none" stroke="currentColor" strokeWidth="1.4" />
-                        <path d="M2.5 4.5L8 8.5l5.5-4" fill="none" stroke="currentColor" strokeWidth="1.4" />
-                      </svg>
-                    )}
-                    {ev.icon === 'spark' && (
-                      <svg viewBox="0 0 16 16" aria-hidden="true">
-                        <path d="M8 2l1.4 4.1L13.5 8l-4.1 1.4L8 13.5 6.6 9.4 2.5 8l4.1-1.9z" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
-                      </svg>
-                    )}
-                    {ev.icon === 'warn' && (
-                      <svg viewBox="0 0 16 16" aria-hidden="true">
-                        <path d="M8 2.2l6 10.6H2z" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
-                        <path d="M8 6.5v3" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-                        <circle cx="8" cy="11.3" r=".85" fill="currentColor" />
-                      </svg>
-                    )}
-                    {ev.icon === 'check' && (
-                      <svg viewBox="0 0 16 16" aria-hidden="true">
-                        <path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
-                      </svg>
-                    )}
-                    {ev.icon === 'pen' && (
-                      <svg viewBox="0 0 16 16" aria-hidden="true">
-                        <path d="M10.5 2.5l3 3-8 8H2.5v-3z" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
-                      </svg>
-                    )}
-                  </span>
-                  <div className="ev-text">
-                    <span dangerouslySetInnerHTML={{ __html: ev.text }} />
-                    <span className="ev-time">{ev.time}</span>
-                  </div>
-                </div>
-              ))}
-            </div>
+            {eventsLoading ? (
+              <div style={{ padding: 'var(--sp-5)', color: 'var(--text-3)', fontSize: 'var(--fs-sm)', textAlign: 'center' }}>
+                Loading audit history...
+              </div>
+            ) : eventsError ? (
+              <div style={{ padding: 'var(--sp-4)', color: 'var(--err-fg)', fontSize: 'var(--fs-sm)', textAlign: 'center' }}>
+                {eventsError}
+              </div>
+            ) : events.length === 0 ? (
+              <div style={{ padding: 'var(--sp-4)', color: 'var(--text-3)', fontSize: 'var(--fs-sm)', textAlign: 'center' }}>
+                No recorded audit activity for this invoice.
+              </div>
+            ) : (
+              <div className="timeline">
+                {events.map((ev) => {
+                  const details = renderEventDetails(ev);
+                  return (
+                    <div key={ev.id} className={`ev ${details.tone || ''}`}>
+                      <span className="ev-icon">
+                        {details.icon === 'mail' && (
+                          <svg viewBox="0 0 16 16" aria-hidden="true">
+                            <rect x="2" y="3.5" width="12" height="9" rx="1.5" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                            <path d="M2.5 4.5L8 8.5l5.5-4" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                          </svg>
+                        )}
+                        {details.icon === 'spark' && (
+                          <svg viewBox="0 0 16 16" aria-hidden="true">
+                            <path d="M8 2l1.4 4.1L13.5 8l-4.1 1.4L8 13.5 6.6 9.4 2.5 8l4.1-1.9z" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
+                          </svg>
+                        )}
+                        {details.icon === 'warn' && (
+                          <svg viewBox="0 0 16 16" aria-hidden="true">
+                            <path d="M8 2.2l6 10.6H2z" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+                            <path d="M8 6.5v3" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                            <circle cx="8" cy="11.3" r=".85" fill="currentColor" />
+                          </svg>
+                        )}
+                        {details.icon === 'check' && (
+                          <svg viewBox="0 0 16 16" aria-hidden="true">
+                            <path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+                          </svg>
+                        )}
+                        {details.icon === 'pen' && (
+                          <svg viewBox="0 0 16 16" aria-hidden="true">
+                            <path d="M10.5 2.5l3 3-8 8H2.5v-3z" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+                          </svg>
+                        )}
+                        {details.icon === 'err' && (
+                          <svg viewBox="0 0 16 16" aria-hidden="true">
+                            <circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
+                            <path d="M5.5 5.5l5 5M10.5 5.5l-5 5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                          </svg>
+                        )}
+                      </span>
+                      <div className="ev-text">
+                        <div>{details.content}</div>
+                        <span className="ev-time" title={details.relativeTime || undefined}>
+                          {details.time}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
             <div className="comment">
               <textarea
                 placeholder="Add audit note or internal comment..."
                 value={commentText}
-                onChange={(e) => setCommentText(e.target.value)}
+                onChange={(e) => {
+                  setCommentText(e.target.value);
+                  if (noteError) setNoteError(null);
+                }}
+                disabled={isPostingNote}
+                maxLength={2000}
               />
-              <div>
+              {noteError && (
+                <div style={{ color: 'var(--err-fg)', fontSize: 'var(--fs-xs)', marginTop: '-4px' }}>
+                  {noteError}
+                </div>
+              )}
+              <div className="comment-actions">
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
                   onClick={handleAddComment}
+                  disabled={isPostingNote || !commentText.trim()}
                 >
-                  Post note
+                  {isPostingNote ? 'Posting...' : 'Post note'}
                 </button>
               </div>
             </div>

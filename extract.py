@@ -22,7 +22,8 @@ from google.genai import types
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, ValidationError, model_validator
 from ingest import IngestedFile, ingest_all_samples
-from validate import ValidationIssue, validate_invoice
+from validate import ValidationIssue, validate_invoice, validate_invoice_detailed
+from audit_log import append_event
 load_dotenv()  # reads .env and sets os.environ from it
 
 # Configuration: Default assumption for ambiguous numeric dates (e.g. 03/04/2026)
@@ -336,7 +337,8 @@ def extract_invoice(ingested: IngestedFile) -> ExtractionResult | None:
     result.model_used = model_used
     if not result.imported_at:
         result.imported_at = datetime.now(timezone.utc).isoformat()
-    result.validation_issues = validate_invoice(result.invoice)
+    issues, rule_results = validate_invoice_detailed(result.invoice)
+    result.validation_issues = issues
     has_low_confidence = any(fc.confidence == "low" for fc in result.field_confidences)
     has_validation_error = any(i.severity == "error" for i in result.validation_issues)
     result.needs_review = has_low_confidence or has_validation_error
@@ -368,6 +370,33 @@ def run_extraction():
 
         output_path = OUTPUT_DIR / f"{ingested.path.stem}.json"
         output_path.write_text(result.model_dump_json(indent=2))
+
+        # Record audit events for newly processed file
+        try:
+            _, rule_results = validate_invoice_detailed(result.invoice)
+            append_event(
+                ingested.path.stem,
+                "received",
+                actor="system",
+                payload={"source_file": ingested.path.name},
+                ts=result.imported_at,
+            )
+            append_event(
+                ingested.path.stem,
+                "extracted",
+                actor="system",
+                payload={"model_used": result.model_used},
+                ts=result.imported_at,
+            )
+            append_event(
+                ingested.path.stem,
+                "validated",
+                actor="system",
+                payload={"rules": rule_results, "issues_count": len(result.validation_issues)},
+                ts=result.imported_at,
+            )
+        except Exception as audit_err:
+            print(f"    [Audit warning] Failed to log events: {audit_err}")
 
         status = "  ⚠ NEEDS REVIEW" if result.needs_review else ""
         print(f"    Saved → {output_path.name} (via {result.model_used}){status}")
