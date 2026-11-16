@@ -16,7 +16,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { InvoiceSummaryItem } from '../types/index.ts';
 import {
-  matchesInvoice,
   filterInvoices,
   getRemovalSuggestions,
   getChipDataForField,
@@ -307,6 +306,7 @@ test('getRemovalSuggestions: Sort order descending and cap at 3', () => {
 test('Chip Data: +N overflow formatting and tooltip generation', () => {
   const single = getChipDataForField('currency', ['MYR']);
   assert.ok(single);
+  if (!single) return;
   assert.equal(single.fieldLabel, 'Currency');
   assert.equal(single.displayValue, 'MYR');
   assert.equal(single.fullTooltip, 'MYR');
@@ -317,6 +317,7 @@ test('Chip Data: +N overflow formatting and tooltip generation', () => {
     'Epic Games',
   ]);
   assert.ok(multiple);
+  if (!multiple) return;
   assert.equal(multiple.fieldLabel, 'Vendor');
   assert.equal(multiple.displayValue, 'Anbagam Rehabilitation Centre +2');
   assert.equal(
