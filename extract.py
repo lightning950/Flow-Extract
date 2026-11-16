@@ -20,7 +20,7 @@ from typing import Any, Optional
 from google import genai
 from google.genai import types
 from dotenv import load_dotenv
-from pydantic import BaseModel, ValidationError, model_validator
+from pydantic import BaseModel, Field, ValidationError, model_validator
 from ingest import IngestedFile, ingest_all_samples
 from validate import ValidationIssue, validate_invoice
 load_dotenv()  # reads .env and sets os.environ from it
@@ -148,7 +148,7 @@ class ExtractionResult(BaseModel):
     rejected: bool = False
     rejection_reason: Optional[str] = None
     rejected_at: Optional[str] = None
-    imported_at: Optional[str] = None  
+    imported_at: Optional[str] = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())  
 
 EXTRACTION_PROMPT = """You are extracting structured data from an invoice or receipt.
 

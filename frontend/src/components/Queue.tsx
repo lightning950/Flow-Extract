@@ -1,6 +1,8 @@
 import React, { useState, useMemo } from 'react';
-import type { InvoiceSummaryItem } from '../types';
+import type { InvoiceSummaryItem, FilterState } from '../types';
+import { DEFAULT_FILTER_STATE } from '../types';
 import { formatMoney, parseInvoiceTimestamp, formatDisplayDate } from '../utils/format';
+import { FilterPopover, getActiveFilterCount, getDateRangeForPreset } from './FilterPopover';
 
 export type SortOption =
   | 'DATE_DESC'
@@ -8,6 +10,37 @@ export type SortOption =
   | 'AMOUNT_DESC'
   | 'AMOUNT_ASC'
   | 'VENDOR_ASC';
+
+/**
+ * Compares currencies for grouped amount sorting:
+ * 1. INR first
+ * 2. Other currencies alphabetically (EUR, USD, etc.)
+ * 3. Null / empty / missing currency last
+ */
+function compareCurrencies(currA?: string | null, currB?: string | null): number {
+  const cA = (currA || '').trim().toUpperCase();
+  const cB = (currB || '').trim().toUpperCase();
+
+  const getRank = (c: string) => {
+    if (!c) return 2;
+    if (c === 'INR') return 0;
+    return 1;
+  };
+
+  const rankA = getRank(cA);
+  const rankB = getRank(cB);
+
+  if (rankA !== rankB) {
+    return rankA - rankB;
+  }
+
+  if (rankA === 1) {
+    const codeDiff = cA.localeCompare(cB);
+    if (codeDiff !== 0) return codeDiff;
+  }
+
+  return 0;
+}
 
 interface QueueProps {
   invoices: InvoiceSummaryItem[];
@@ -39,6 +72,29 @@ export const Queue: React.FC<QueueProps> = ({
   const [search, setSearch] = useState('');
   const [sortBy, setSortBy] = useState<SortOption>('DATE_DESC');
   const [isDragOver, setIsDragOver] = useState(false);
+  const [activeFilters, setActiveFilters] = useState<FilterState>(DEFAULT_FILTER_STATE);
+  const [isFilterOpen, setIsFilterOpen] = useState(false);
+
+  const availableCurrencies = useMemo(() => {
+    const set = new Set<string>();
+    invoices.forEach((i) => {
+      if (i.currency) set.add(i.currency.toUpperCase());
+      else set.add('INR');
+    });
+    return Array.from(set).sort();
+  }, [invoices]);
+
+  const availableVendors = useMemo(() => {
+    const set = new Set<string>();
+    invoices.forEach((i) => {
+      if (i.vendor_name && i.vendor_name.trim()) set.add(i.vendor_name.trim());
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [invoices]);
+
+  const activeFilterCount = useMemo(() => {
+    return getActiveFilterCount(activeFilters);
+  }, [activeFilters]);
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
@@ -60,19 +116,76 @@ export const Queue: React.FC<QueueProps> = ({
     }
   };
 
-  const filtered = invoices.filter((item) => {
-    if (filter === 'NEEDS_REVIEW' && (item.rejected || !item.needs_review)) return false;
-    if (filter === 'APPROVED' && (item.rejected || item.needs_review)) return false;
-    if (filter === 'REJECTED' && !item.rejected) return false;
+  const filtered = useMemo(() => {
+    return invoices.filter((item) => {
+      // 1. Status Tab filter
+      if (filter === 'NEEDS_REVIEW' && (item.rejected || !item.needs_review)) return false;
+      if (filter === 'APPROVED' && (item.rejected || item.needs_review)) return false;
+      if (filter === 'REJECTED' && !item.rejected) return false;
 
-    if (!search.trim()) return true;
-    const q = search.toLowerCase();
-    return (
-      (item.vendor_name || '').toLowerCase().includes(q) ||
-      (item.invoice_number || '').toLowerCase().includes(q) ||
-      item.id.toLowerCase().includes(q)
-    );
-  });
+      // 2. Search query filter
+      if (search.trim()) {
+        const q = search.toLowerCase();
+        const vMatch = (item.vendor_name || '').toLowerCase().includes(q);
+        const nMatch = (item.invoice_number || '').toLowerCase().includes(q);
+        const idMatch = item.id.toLowerCase().includes(q);
+        if (!vMatch && !nMatch && !idMatch) return false;
+      }
+
+      // 3. Date range filter
+      let rangeStart = '';
+      let rangeEnd = '';
+      if (activeFilters.datePreset === 'custom') {
+        rangeStart = activeFilters.customStartDate;
+        rangeEnd = activeFilters.customEndDate;
+      } else if (activeFilters.datePreset !== 'all') {
+        const range = getDateRangeForPreset(activeFilters.datePreset);
+        if (range) {
+          rangeStart = range.start;
+          rangeEnd = range.end;
+        }
+      }
+
+      if (rangeStart || rangeEnd) {
+        const rawDate = activeFilters.dateBasis === 'imported_at' ? item.imported_at : item.invoice_date;
+        if (!rawDate) return false;
+        const dateIso = rawDate.slice(0, 10);
+        if (rangeStart && dateIso < rangeStart) return false;
+        if (rangeEnd && dateIso > rangeEnd) return false;
+      }
+
+      // 4. Vendor filter
+      if (activeFilters.vendors.length > 0) {
+        if (!item.vendor_name || !activeFilters.vendors.includes(item.vendor_name)) {
+          return false;
+        }
+      }
+
+      // 5. Currency filter
+      if (activeFilters.currency !== 'ALL') {
+        const itemCurr = (item.currency || 'INR').toUpperCase();
+        if (itemCurr !== activeFilters.currency.toUpperCase()) {
+          return false;
+        }
+      }
+
+      // 6. Amount range filter
+      if (activeFilters.minAmount.trim() !== '') {
+        const min = parseFloat(activeFilters.minAmount);
+        if (!isNaN(min) && (item.total ?? 0) < min) {
+          return false;
+        }
+      }
+      if (activeFilters.maxAmount.trim() !== '') {
+        const max = parseFloat(activeFilters.maxAmount);
+        if (!isNaN(max) && (item.total ?? 0) > max) {
+          return false;
+        }
+      }
+
+      return true;
+    });
+  }, [invoices, filter, search, activeFilters]);
 
   const sorted = useMemo(() => {
     return [...filtered].sort((a, b) => {
@@ -91,15 +204,25 @@ export const Queue: React.FC<QueueProps> = ({
         return (a.vendor_name || '').localeCompare(b.vendor_name || '');
       }
       if (sortBy === 'AMOUNT_DESC') {
+        const currDiff = compareCurrencies(a.currency, b.currency);
+        if (currDiff !== 0) return currDiff;
         const amtA = a.total ?? 0;
         const amtB = b.total ?? 0;
         if (amtA !== amtB) return amtB - amtA;
+        const timeA = parseInvoiceTimestamp(a.invoice_date);
+        const timeB = parseInvoiceTimestamp(b.invoice_date);
+        if (timeA !== timeB) return timeB - timeA;
         return (a.vendor_name || '').localeCompare(b.vendor_name || '');
       }
       if (sortBy === 'AMOUNT_ASC') {
+        const currDiff = compareCurrencies(a.currency, b.currency);
+        if (currDiff !== 0) return currDiff;
         const amtA = a.total ?? 0;
         const amtB = b.total ?? 0;
         if (amtA !== amtB) return amtA - amtB;
+        const timeA = parseInvoiceTimestamp(a.invoice_date);
+        const timeB = parseInvoiceTimestamp(b.invoice_date);
+        if (timeA !== timeB) return timeB - timeA;
         return (a.vendor_name || '').localeCompare(b.vendor_name || '');
       }
       if (sortBy === 'VENDOR_ASC') {
@@ -240,7 +363,38 @@ export const Queue: React.FC<QueueProps> = ({
             <option value="AMOUNT_ASC">Amount (Low to High)</option>
             <option value="VENDOR_ASC">Vendor (A → Z)</option>
           </select>
+          <button
+            type="button"
+            className={`inbox-filter-btn ${activeFilterCount > 0 ? 'active' : ''}`}
+            onClick={() => setIsFilterOpen((prev) => !prev)}
+            aria-expanded={isFilterOpen}
+            aria-label="Filter documents"
+          >
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <polygon points="2 3 14 3 9.5 8.5 9.5 13 6.5 14.5 6.5 8.5 2 3" />
+            </svg>
+            <span>Filter</span>
+            {activeFilterCount > 0 && <span className="filter-badge">{activeFilterCount}</span>}
+          </button>
         </div>
+        <FilterPopover
+          isOpen={isFilterOpen}
+          onClose={() => setIsFilterOpen(false)}
+          filters={activeFilters}
+          onApply={(next) => setActiveFilters(next)}
+          onClear={() => setActiveFilters(DEFAULT_FILTER_STATE)}
+          availableVendors={availableVendors}
+          availableCurrencies={availableCurrencies}
+        />
       </div>
 
       {/* Documents List */}
@@ -266,7 +420,25 @@ export const Queue: React.FC<QueueProps> = ({
         ) : sorted.length === 0 && !isUploading ? (
           <li className="empty">
             <strong>No matching invoices</strong>
-            Try searching for a different vendor or reference number.
+            {activeFilterCount > 0 || search.trim() ? (
+              <>
+                <span style={{ marginTop: '2px', color: 'var(--text-3)' }}>
+                  No documents match active filters or search terms.
+                </span>
+                <button
+                  type="button"
+                  className="link-btn-clear"
+                  onClick={() => {
+                    setSearch('');
+                    setActiveFilters(DEFAULT_FILTER_STATE);
+                  }}
+                >
+                  Clear filters
+                </button>
+              </>
+            ) : (
+              <span>No invoices found in this view.</span>
+            )}
           </li>
         ) : (
           sorted.map((inv) => {

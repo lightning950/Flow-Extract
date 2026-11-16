@@ -85,3 +85,28 @@ export interface InvoiceDetailResponse {
   confidence_notes: any[];
 }
 
+export type DateBasis = 'invoice_date' | 'imported_at';
+export type DatePreset = 'all' | 'this_month' | 'last_month' | 'last_3_months' | 'custom';
+
+export interface FilterState {
+  dateBasis: DateBasis;
+  datePreset: DatePreset;
+  customStartDate: string;
+  customEndDate: string;
+  vendors: string[];
+  currency: string;
+  minAmount: string;
+  maxAmount: string;
+}
+
+export const DEFAULT_FILTER_STATE: FilterState = {
+  dateBasis: 'invoice_date',
+  datePreset: 'all',
+  customStartDate: '',
+  customEndDate: '',
+  vendors: [],
+  currency: 'ALL',
+  minAmount: '',
+  maxAmount: '',
+};
+
