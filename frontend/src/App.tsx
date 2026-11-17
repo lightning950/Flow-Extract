@@ -31,7 +31,7 @@ export function App() {
   const [showDuplicateConfirm, setShowDuplicateConfirm] = useState(false);
   const [showRejectDialog, setShowRejectDialog] = useState(false);
   const [rejectionReason, setRejectionReason] = useState('');
-  const [filteredIds, setFilteredIds] = useState<Set<string> | null>(null);
+  const [visibleIds, setVisibleIds] = useState<string[] | null>(null);
   const [targetDocToShow, setTargetDocToShow] = useState<InvoiceDetailResponse | null>(null);
 
   // Sync theme with data-theme attribute on root
@@ -101,22 +101,27 @@ export function App() {
     };
   }, [selectedId]);
 
-  // Keyboard navigation: J (next), K (prev), A (approve)
+  // Keyboard navigation & Pager: strictly follows the active, filtered and sorted queue
+  const effectiveIds = useMemo(() => {
+    return visibleIds !== null ? visibleIds : invoices.map((i) => i.id);
+  }, [visibleIds, invoices]);
+
   const currentIndex = useMemo(() => {
-    return invoices.findIndex((i) => i.id === selectedId);
-  }, [invoices, selectedId]);
+    if (!selectedId) return -1;
+    return effectiveIds.indexOf(selectedId);
+  }, [effectiveIds, selectedId]);
 
   const handleNextDoc = useCallback(() => {
-    if (currentIndex >= 0 && currentIndex < invoices.length - 1) {
-      setSelectedId(invoices[currentIndex + 1].id);
+    if (currentIndex >= 0 && currentIndex < effectiveIds.length - 1) {
+      setSelectedId(effectiveIds[currentIndex + 1]);
     }
-  }, [currentIndex, invoices]);
+  }, [currentIndex, effectiveIds]);
 
   const handlePrevDoc = useCallback(() => {
     if (currentIndex > 0) {
-      setSelectedId(invoices[currentIndex - 1].id);
+      setSelectedId(effectiveIds[currentIndex - 1]);
     }
-  }, [currentIndex, invoices]);
+  }, [currentIndex, effectiveIds]);
 
   const executeApproval = async () => {
     if (!currentInvoice) return;
@@ -252,24 +257,6 @@ export function App() {
   const vendorName = currentInvoice?.invoice?.vendor_name || 'Document Detail';
   const invoiceNum = currentInvoice?.invoice?.invoice_number || 'UNKNOWN';
 
-  const isSelectedDocHidden = Boolean(
-    selectedId && filteredIds && !filteredIds.has(selectedId)
-  );
-
-  const handleShowInList = () => {
-    if (!currentInvoice) return;
-
-    if (filter === 'NEEDS_REVIEW' && (currentInvoice.rejected || !currentInvoice.needs_review)) {
-      setFilter('ALL');
-    } else if (filter === 'APPROVED' && (currentInvoice.rejected || currentInvoice.needs_review)) {
-      setFilter('ALL');
-    } else if (filter === 'REJECTED' && !currentInvoice.rejected) {
-      setFilter('ALL');
-    }
-
-    setTargetDocToShow(currentInvoice);
-  };
-
   return (
     <div className="app-shell" id="app">
       {/* Unified Executive Top Navigation Bar */}
@@ -298,7 +285,7 @@ export function App() {
           uploadFileName={uploadFileName}
           uploadError={uploadError}
           onDismissError={() => setUploadError(null)}
-          onFilteredIdsChange={setFilteredIds}
+          onVisibleIdsChange={setVisibleIds}
           targetDocToShow={targetDocToShow}
           onTargetDocHandled={() => setTargetDocToShow(null)}
         />
@@ -328,7 +315,9 @@ export function App() {
 
             <div className="pager">
               <span id="pager-label">
-                {currentIndex >= 0 ? `${currentIndex + 1} of ${invoices.length}` : ''}
+                {currentIndex >= 0 && effectiveIds.length > 0
+                  ? `${currentIndex + 1} of ${effectiveIds.length}`
+                  : ''}
               </span>
               <button
                 className="icon-btn"
@@ -347,7 +336,7 @@ export function App() {
                 id="next-doc"
                 aria-label="Next document (J)"
                 title="Next document (J)"
-                disabled={currentIndex >= invoices.length - 1}
+                disabled={currentIndex < 0 || currentIndex >= effectiveIds.length - 1}
                 onClick={handleNextDoc}
               >
                 <svg viewBox="0 0 16 16">
@@ -381,19 +370,6 @@ export function App() {
                 </h2>
                 <div className="title-sub">
                   #{invoiceNum} • {formatDisplayDate(currentInvoice?.invoice?.invoice_date)}
-                  {isSelectedDocHidden && (
-                    <span className="hidden-doc-pill">
-                      <span>Hidden by current filters</span>
-                      <button
-                        type="button"
-                        className="hidden-doc-btn"
-                        onClick={handleShowInList}
-                        aria-label="Relax filters and reveal this document in invoice queue"
-                      >
-                        Show in list
-                      </button>
-                    </span>
-                  )}
                 </div>
               </div>
             </div>

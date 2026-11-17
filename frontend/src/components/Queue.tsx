@@ -67,6 +67,7 @@ interface QueueProps {
   uploadError?: string | null;
   onDismissError?: () => void;
   onFilteredIdsChange?: (ids: Set<string>) => void;
+  onVisibleIdsChange?: (ids: string[]) => void;
   targetDocToShow?: InvoiceDetailResponse | null;
   onTargetDocHandled?: () => void;
 }
@@ -84,6 +85,7 @@ export const Queue: React.FC<QueueProps> = ({
   uploadError,
   onDismissError,
   onFilteredIdsChange,
+  onVisibleIdsChange,
   targetDocToShow,
   onTargetDocHandled,
 }) => {
@@ -382,6 +384,12 @@ export const Queue: React.FC<QueueProps> = ({
       return a.id.localeCompare(b.id);
     });
   }, [filtered, effectiveSort]);
+
+  useEffect(() => {
+    if (onVisibleIdsChange) {
+      onVisibleIdsChange(sorted.map((item) => item.id));
+    }
+  }, [sorted, onVisibleIdsChange]);
 
   // Group by month ONLY when sorted by date (newest or oldest)
   const monthGroups = useMemo(() => {
