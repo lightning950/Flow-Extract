@@ -27,6 +27,10 @@
   --err-fg:  #B42318; --err-bg:  #FEF3F2; --err-line:  #FECDCA; --err-dot:  #F04438;
   --info-fg: #3B5BDB; --info-bg: #EEF2FF; --info-line: #C7D2FE;
 
+  /* Search match highlights */
+  --match-bg:   rgba(37, 99, 235, 0.14);
+  --match-text: #1d4ed8;
+
   /* Field marks drawn over the source document (document is always white) */
   --mark:        rgba(59, 91, 219, .12);
   --mark-line:   rgba(59, 91, 219, .55);
@@ -62,6 +66,8 @@
     --ok-fg: #5FD39A; --ok-bg: #0F2619; --ok-line: #1F5236;
     --err-fg: #FF8A80; --err-bg: #2D1414; --err-line: #6A2522;
     --info-fg: #8CA3FF; --info-bg: #1B2140; --info-line: #34407A;
+    --match-bg:   rgba(96, 165, 250, 0.22);
+    --match-text: #bfdbfe;
     --shadow-xs: 0 1px 2px rgba(0,0,0,.4);
     --shadow-sm: 0 1px 3px rgba(0,0,0,.5);
     --shadow-lg: 0 12px 28px -6px rgba(0,0,0,.6);
@@ -98,6 +104,8 @@
   --err-fg:  #FF8078; --err-bg:  rgba(255, 90, 80, 0.10);  --err-line:  rgba(255, 90, 80, 0.28);
   --ok-fg:   #4FCB8F; --ok-bg:   rgba(79, 203, 143, 0.10); --ok-line:   rgba(79, 203, 143, 0.25);
   --info-fg: #8CA3FF; --info-bg: rgba(140, 163, 255, 0.10); --info-line: rgba(140, 163, 255, 0.25);
+  --match-bg:   rgba(96, 165, 250, 0.22);
+  --match-text: #bfdbfe;
 
   --shadow-xs: 0 1px 2px rgba(0, 0, 0, .4);
   --shadow-sm: 0 1px 3px rgba(0, 0, 0, .5);

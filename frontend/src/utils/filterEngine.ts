@@ -9,11 +9,79 @@
  * - Active filters are represented as Record<string, string[]> mapping fieldKey -> string[].
  */
 
+import React from 'react';
 import type { InvoiceSummaryItem, FilterState } from '../types/index.ts';
-import { formatDisplayDate } from './format.ts';
+import { formatDisplayDate, formatMoney } from './format.ts';
 
 export type FilterFieldKey = 'vendor' | 'currency' | 'date' | 'amount';
 export type ActiveFilters = Record<string, string[]>;
+
+export type MatchedField =
+  | 'vendor_name'
+  | 'invoice_number'
+  | 'vendor_gstin'
+  | 'customer_gstin'
+  | 'total'
+  | 'invoice_date'
+  | 'id';
+
+export interface InvoiceMatchResult {
+  matched: boolean;
+  field?: MatchedField;
+  matchedValue?: string;
+  matchedLabel?: string;
+}
+
+export interface HighlightSegment {
+  text: string;
+  isMatch: boolean;
+}
+
+/**
+ * Splits text into highlighted / non-highlighted segments safely.
+ * Escapes regex special characters in the query.
+ * If query doesn't appear in text (e.g. normalized match), returns full text without highlighting.
+ */
+export function splitHighlight(text: string, query: string): HighlightSegment[] {
+  if (!text) return [];
+  if (!query) return [{ text, isMatch: false }];
+  const trimmed = query.trim();
+  if (!trimmed) return [{ text, isMatch: false }];
+
+  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  try {
+    const regex = new RegExp(`(${escaped})`, 'i');
+    if (!regex.test(text)) {
+      return [{ text, isMatch: false }];
+    }
+    const parts = text.split(new RegExp(`(${escaped})`, 'gi'));
+    const lowerTrimmed = trimmed.toLowerCase();
+    return parts
+      .filter((p) => p.length > 0)
+      .map((part) => ({
+        text: part,
+        isMatch: part.toLowerCase() === lowerTrimmed,
+      }));
+  } catch {
+    return [{ text, isMatch: false }];
+  }
+}
+
+/**
+ * Renders highlighted text as safe React nodes without HTML injection.
+ */
+export function renderHighlightedText(text: string, query: string): React.ReactNode {
+  const segments = splitHighlight(text, query);
+  if (segments.length === 0) return text;
+  if (segments.length === 1 && !segments[0].isMatch) {
+    return text;
+  }
+  return segments.map((seg, i) =>
+    seg.isMatch
+      ? React.createElement('mark', { key: i, className: 'match-highlight' }, seg.text)
+      : seg.text
+  );
+}
 
 export interface FilterChipData {
   fieldKey: string;
@@ -121,6 +189,7 @@ export function matchesAmountConstraint(
 
 /**
  * Evaluates whether an invoice matches all active filters, status tab, and search query.
+ * Returns { matched: boolean, field?: MatchedField, matchedValue?: string, matchedLabel?: string }
  */
 export function matchesInvoice(
   item: InvoiceSummaryItem,
@@ -128,52 +197,95 @@ export function matchesInvoice(
   activeFilters: ActiveFilters,
   searchText: string = '',
   dateBasis: 'invoice_date' | 'imported_at' = 'invoice_date'
-): boolean {
+): InvoiceMatchResult {
   // 1. Status Tab (Review / Passed / Rejected / All)
-  if (statusTab === 'NEEDS_REVIEW' && (item.rejected || !item.needs_review)) return false;
-  if (statusTab === 'APPROVED' && (item.rejected || item.needs_review)) return false;
-  if (statusTab === 'REJECTED' && !item.rejected) return false;
+  if (statusTab === 'NEEDS_REVIEW' && (item.rejected || !item.needs_review)) return { matched: false };
+  if (statusTab === 'APPROVED' && (item.rejected || item.needs_review)) return { matched: false };
+  if (statusTab === 'REJECTED' && !item.rejected) return { matched: false };
+
+  let matchedField: MatchedField | undefined;
+  let matchedValue: string | undefined;
+  let matchedLabel: string | undefined;
 
   // 2. Search Text (case-insensitive substring match)
   const cleanSearch = searchText.trim().toLowerCase();
   if (cleanSearch) {
-    // 2a. Vendor name, invoice number, document id
-    const vMatch = (item.vendor_name || '').toLowerCase().includes(cleanSearch);
-    const nMatch = (item.invoice_number || '').toLowerCase().includes(cleanSearch);
-    const idMatch = item.id.toLowerCase().includes(cleanSearch);
-
-    // 2b. GSTIN (uppercase, whitespace stripped)
-    const searchGstin = cleanSearch.toUpperCase().replace(/\s+/g, '');
-    const vGstinMatch = item.vendor_gstin
-      ? item.vendor_gstin.toUpperCase().replace(/\s+/g, '').includes(searchGstin)
-      : false;
-    const cGstinMatch = item.customer_gstin
-      ? item.customer_gstin.toUpperCase().replace(/\s+/g, '').includes(searchGstin)
-      : false;
-
-    // 2c. Amount matching (strip commas, spaces, currency symbols like ₹, $, RM, €, £, INR, USD, etc.)
-    // Require 3+ characters for amount matching to avoid trivial 1-2 digit false-positives
-    const searchAmountClean = cleanSearch.replace(/[₹$€£\s,]|rm|inr|usd|myr|eur/gi, '');
-    let amtMatch = false;
-    if (searchAmountClean.length >= 3 && /^\d+(\.\d+)?$/.test(searchAmountClean)) {
-      if (item.total !== null && item.total !== undefined) {
-        const totalStr = String(item.total);
-        const totalFixed = item.total.toFixed(2);
-        amtMatch = totalStr.includes(searchAmountClean) || totalFixed.includes(searchAmountClean);
-      }
+    // 2a. Vendor name
+    if ((item.vendor_name || '').toLowerCase().includes(cleanSearch)) {
+      matchedField = 'vendor_name';
+      matchedValue = item.vendor_name || '';
+      matchedLabel = 'Vendor match';
     }
+    // 2b. Invoice number
+    else if ((item.invoice_number || '').toLowerCase().includes(cleanSearch)) {
+      matchedField = 'invoice_number';
+      matchedValue = item.invoice_number || '';
+      matchedLabel = 'Invoice # match';
+    }
+    // 2c. Vendor GSTIN (normalized comparison: uppercase + whitespace stripped)
+    else {
+      const searchGstin = cleanSearch.toUpperCase().replace(/\s+/g, '');
+      const rawVGstin = item.vendor_gstin || '';
+      const cleanVGstin = rawVGstin.toUpperCase().replace(/\s+/g, '');
+      if (rawVGstin && cleanVGstin.includes(searchGstin)) {
+        matchedField = 'vendor_gstin';
+        matchedValue = rawVGstin;
+        matchedLabel = 'GSTIN match';
+      }
+      // 2d. Customer GSTIN
+      else {
+        const rawCGstin = item.customer_gstin || '';
+        const cleanCGstin = rawCGstin.toUpperCase().replace(/\s+/g, '');
+        if (rawCGstin && cleanCGstin.includes(searchGstin)) {
+          matchedField = 'customer_gstin';
+          matchedValue = rawCGstin;
+          matchedLabel = 'GSTIN match';
+        }
+        // 2e. Amount matching (strip commas, spaces, currency symbols like ₹, $, RM, €, £, INR, USD, etc.)
+        else {
+          const searchAmountClean = cleanSearch.replace(/[₹$€£\s,]|rm|inr|usd|myr|eur/gi, '');
+          let isAmtMatch = false;
+          if (searchAmountClean.length >= 3 && /^\d+(\.\d+)?$/.test(searchAmountClean)) {
+            if (item.total !== null && item.total !== undefined) {
+              const totalStr = String(item.total);
+              const totalFixed = item.total.toFixed(2);
+              if (totalStr.includes(searchAmountClean) || totalFixed.includes(searchAmountClean)) {
+                isAmtMatch = true;
+                matchedField = 'total';
+                matchedValue = formatMoney(item.total, item.currency);
+                matchedLabel = 'Amount match';
+              }
+            }
+          }
 
-    // 2d. Date matching (displayed format "17 Oct 2025", raw format, and ISO YYYY-MM-DD)
-    const dispDate = item.invoice_date ? formatDisplayDate(item.invoice_date).toLowerCase() : '';
-    const rawDate = (item.raw_invoice_date || '').toLowerCase();
-    const isoDate = (item.invoice_date || '').toLowerCase();
-    const dateMatch =
-      dispDate.includes(cleanSearch) ||
-      rawDate.includes(cleanSearch) ||
-      isoDate.includes(cleanSearch);
+          // 2f. Date matching (displayed format "17 Oct 2025", raw format, and ISO YYYY-MM-DD)
+          if (!isAmtMatch) {
+            const dispDate = item.invoice_date ? formatDisplayDate(item.invoice_date) : '';
+            const rawDate = item.raw_invoice_date || '';
+            const isoDate = item.invoice_date || '';
 
-    if (!vMatch && !nMatch && !idMatch && !vGstinMatch && !cGstinMatch && !amtMatch && !dateMatch) {
-      return false;
+            if (dispDate && dispDate.toLowerCase().includes(cleanSearch)) {
+              matchedField = 'invoice_date';
+              matchedValue = dispDate;
+              matchedLabel = 'Date match';
+            } else if (rawDate && rawDate.toLowerCase().includes(cleanSearch)) {
+              matchedField = 'invoice_date';
+              matchedValue = rawDate;
+              matchedLabel = 'Date match';
+            } else if (isoDate && isoDate.toLowerCase().includes(cleanSearch)) {
+              matchedField = 'invoice_date';
+              matchedValue = dispDate || isoDate;
+              matchedLabel = 'Date match';
+            } else if (item.id.toLowerCase().includes(cleanSearch)) {
+              matchedField = 'id';
+              matchedValue = item.id;
+              matchedLabel = 'ID match';
+            } else {
+              return { matched: false };
+            }
+          }
+        }
+      }
     }
   }
 
@@ -182,23 +294,26 @@ export function matchesInvoice(
     if (!values || values.length === 0) continue;
 
     if (fieldKey === 'vendor') {
-      // OR within vendors: matches if item vendor equals ANY selected vendor
       const matched = values.some((v) => v === item.vendor_name);
-      if (!matched) return false;
+      if (!matched) return { matched: false };
     } else if (fieldKey === 'currency') {
-      // OR within currencies: matches if item currency equals ANY selected currency
       const itemCurr = (item.currency || 'INR').toUpperCase();
       const matched = values.some((c) => c.toUpperCase() === itemCurr);
-      if (!matched) return false;
+      if (!matched) return { matched: false };
     } else if (fieldKey === 'date') {
       const rawDate = dateBasis === 'imported_at' ? item.imported_at : item.invoice_date;
-      if (!matchesDateConstraint(rawDate, values)) return false;
+      if (!matchesDateConstraint(rawDate, values)) return { matched: false };
     } else if (fieldKey === 'amount') {
-      if (!matchesAmountConstraint(item.total, values)) return false;
+      if (!matchesAmountConstraint(item.total, values)) return { matched: false };
     }
   }
 
-  return true;
+  return {
+    matched: true,
+    field: matchedField,
+    matchedValue,
+    matchedLabel,
+  };
 }
 
 /**
@@ -212,7 +327,7 @@ export function filterInvoices(
   dateBasis: 'invoice_date' | 'imported_at' = 'invoice_date'
 ): InvoiceSummaryItem[] {
   return items.filter((item) =>
-    matchesInvoice(item, statusTab, activeFilters, searchText, dateBasis)
+    matchesInvoice(item, statusTab, activeFilters, searchText, dateBasis).matched
   );
 }
 

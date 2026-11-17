@@ -20,6 +20,7 @@ import {
   filterInvoices,
   getRemovalSuggestions,
   getChipDataForField,
+  splitHighlight,
   type ActiveFilters,
 } from './filterEngine.ts';
 import {
@@ -335,37 +336,123 @@ test('Chip Data: +N overflow formatting and tooltip generation', () => {
 test('Search Normalization: GSTIN case-insensitive and whitespace stripping', () => {
   const inv = mockInvoices[0]; // vendor_gstin: '07AABCB1234F1Z1'
   // Lowercase with spaces
-  assert.equal(matchesInvoice(inv, 'ALL', {}, ' 07 aabcb 1234f1z1 '), true);
+  assert.equal(matchesInvoice(inv, 'ALL', {}, ' 07 aabcb 1234f1z1 ').matched, true);
   // Partial substring
-  assert.equal(matchesInvoice(inv, 'ALL', {}, 'aabcb1234'), true);
+  assert.equal(matchesInvoice(inv, 'ALL', {}, 'aabcb1234').matched, true);
   // Non-matching GSTIN
-  assert.equal(matchesInvoice(inv, 'ALL', {}, '29ABCDE1234F1Z5'), false);
+  assert.equal(matchesInvoice(inv, 'ALL', {}, '29ABCDE1234F1Z5').matched, false);
 });
 
 test('Search Normalization: Amounts stripped of currency symbols, commas, and requiring 3+ chars', () => {
   const inv = mockInvoices[0]; // total: 2500
   // With rupee symbol and comma
-  assert.equal(matchesInvoice(inv, 'ALL', {}, '₹ 2,500'), true);
+  assert.equal(matchesInvoice(inv, 'ALL', {}, '₹ 2,500').matched, true);
   // With dollar symbol
-  assert.equal(matchesInvoice(inv, 'ALL', {}, '$2500'), true);
+  assert.equal(matchesInvoice(inv, 'ALL', {}, '$2500').matched, true);
   // With currency code
-  assert.equal(matchesInvoice(inv, 'ALL', {}, 'INR 2500'), true);
+  assert.equal(matchesInvoice(inv, 'ALL', {}, 'INR 2500').matched, true);
   // Exactly 3 chars
-  assert.equal(matchesInvoice(inv, 'ALL', {}, '500'), true);
+  assert.equal(matchesInvoice(inv, 'ALL', {}, '500').matched, true);
   // Less than 3 chars (e.g. '25') must NOT trigger amount matching to avoid false positives
-  assert.equal(matchesInvoice(inv, 'ALL', {}, '25'), false);
+  assert.equal(matchesInvoice(inv, 'ALL', {}, '25').matched, false);
 });
 
 test('Search Normalization: Displayed and ISO date formats', () => {
   const inv = mockInvoices[0]; // invoice_date: '2026-10-15' -> formatted: '15 Oct 2026'
   // Displayed date format
-  assert.equal(matchesInvoice(inv, 'ALL', {}, '15 Oct 2026'), true);
+  assert.equal(matchesInvoice(inv, 'ALL', {}, '15 Oct 2026').matched, true);
   // Month text
-  assert.equal(matchesInvoice(inv, 'ALL', {}, 'Oct 2026'), true);
+  assert.equal(matchesInvoice(inv, 'ALL', {}, 'Oct 2026').matched, true);
   // ISO format
-  assert.equal(matchesInvoice(inv, 'ALL', {}, '2026-10-15'), true);
+  assert.equal(matchesInvoice(inv, 'ALL', {}, '2026-10-15').matched, true);
   // Non-matching date
-  assert.equal(matchesInvoice(inv, 'ALL', {}, '15 Nov 2026'), false);
+  assert.equal(matchesInvoice(inv, 'ALL', {}, '15 Nov 2026').matched, false);
+});
+
+test('Search Match Feedback: Matched-field detection per field type', () => {
+  const inv: InvoiceSummaryItem = {
+    id: 'inv-test',
+    vendor_name: 'Tata Consultancy Services (TCS)',
+    invoice_number: 'INV.2026.001',
+    invoice_date: '2026-08-20',
+    currency: 'INR',
+    total: 9450,
+    status: 'Auto-Approved',
+    needs_review: false,
+    human_reviewed: false,
+    rejected: false,
+    issues_count: 0,
+    source_type: 'pdf',
+    vendor_gstin: '27AAACT2727Q1ZB',
+    customer_gstin: '06AAACB2894G1ZR',
+  };
+
+  // vendor_name match
+  const resVendor = matchesInvoice(inv, 'ALL', {}, 'Tata Consultancy');
+  assert.equal(resVendor.matched, true);
+  assert.equal(resVendor.field, 'vendor_name');
+
+  // invoice_number match
+  const resInvNum = matchesInvoice(inv, 'ALL', {}, 'INV.2026');
+  assert.equal(resInvNum.matched, true);
+  assert.equal(resInvNum.field, 'invoice_number');
+
+  // vendor_gstin match
+  const resVGstin = matchesInvoice(inv, 'ALL', {}, 'AAACT2727');
+  assert.equal(resVGstin.matched, true);
+  assert.equal(resVGstin.field, 'vendor_gstin');
+
+  // customer_gstin match
+  const resCGstin = matchesInvoice(inv, 'ALL', {}, 'AAACB2894');
+  assert.equal(resCGstin.matched, true);
+  assert.equal(resCGstin.field, 'customer_gstin');
+
+  // total amount match
+  const resAmt = matchesInvoice(inv, 'ALL', {}, '₹9,450');
+  assert.equal(resAmt.matched, true);
+  assert.equal(resAmt.field, 'total');
+
+  // invoice_date match
+  const resDate = matchesInvoice(inv, 'ALL', {}, '20 Aug 2026');
+  assert.equal(resDate.matched, true);
+  assert.equal(resDate.field, 'invoice_date');
+});
+
+test('Highlight Splitting: Handles regex special characters like "(" and "." safely', () => {
+  const text = 'Tata Consultancy Services (TCS) v1.0';
+
+  // Match containing "("
+  const segmentsParen = splitHighlight(text, '(TCS)');
+  assert.deepEqual(segmentsParen, [
+    { text: 'Tata Consultancy Services ', isMatch: false },
+    { text: '(TCS)', isMatch: true },
+    { text: ' v1.0', isMatch: false },
+  ]);
+
+  // Match containing "."
+  const segmentsDot = splitHighlight(text, '1.0');
+  assert.deepEqual(segmentsDot, [
+    { text: 'Tata Consultancy Services (TCS) v', isMatch: false },
+    { text: '1.0', isMatch: true },
+  ]);
+});
+
+test('Highlight Splitting: Returns full text unhighlighted when only normalized form matches', () => {
+  // When displayed text is "2500" but user typed "2,500" or "₹ 2,500"
+  const text = '2500';
+  const query = '2,500';
+  const segments = splitHighlight(text, query);
+  assert.deepEqual(segments, [
+    { text: '2500', isMatch: false },
+  ]);
+
+  // Similarly for GSTIN with whitespace
+  const gstinDisplay = '07AABCB1234F1Z1';
+  const gstinQuery = '07 aabcb';
+  const gstinSegments = splitHighlight(gstinDisplay, gstinQuery);
+  assert.deepEqual(gstinSegments, [
+    { text: '07AABCB1234F1Z1', isMatch: false },
+  ]);
 });
 
 test('Tab Default Sort: Nullable sortBy behavior', () => {

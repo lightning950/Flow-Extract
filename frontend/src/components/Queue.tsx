@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import type { InvoiceSummaryItem, FilterState, InvoiceDetailResponse } from '../types';
 import { DEFAULT_FILTER_STATE } from '../types';
 import { formatMoney, parseInvoiceTimestamp, formatDisplayDate, getMonthGroupHeader } from '../utils/format';
@@ -6,6 +6,8 @@ import { FilterPopover } from './FilterPopover';
 import { FilterChip } from './FilterChip';
 import {
   filterInvoices,
+  matchesInvoice,
+  renderHighlightedText,
   filterStateToActiveFilters,
   removeFieldFromFilterState,
   getChipDataForField,
@@ -90,6 +92,8 @@ export const Queue: React.FC<QueueProps> = ({
   onTargetDocHandled,
 }) => {
   const [search, setSearch] = useState('');
+  const [isSearchFocused, setIsSearchFocused] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [userSortBy, setUserSortBy] = useState<SortOption | null>(() => {
     return loadQueuePreferences().sortBy;
   });
@@ -103,6 +107,17 @@ export const Queue: React.FC<QueueProps> = ({
 
   // Compute effective sort: user choice if specified, otherwise tab-specific default
   const effectiveSort: SortOption = userSortBy ?? getTabDefaultSort(filter);
+
+  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      setSearch('');
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      const firstItem = document.querySelector('.list .row') as HTMLElement | null;
+      firstItem?.focus();
+    }
+  };
 
   const availableCurrencies = useMemo(() => {
     const set = new Set<string>();
@@ -446,22 +461,43 @@ export const Queue: React.FC<QueueProps> = ({
         </div>
 
         {/* Search */}
-        <label className="search" htmlFor="search-input">
+        <div className="search" role="search">
           <svg viewBox="0 0 16 16" aria-hidden="true">
             <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
             <path d="M10.5 10.5L14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
           </svg>
           <input
+            ref={searchInputRef}
             id="search-input"
             type="search"
-            placeholder="Search vendor, invoice #, GSTIN, amount, date..."
+            placeholder="Search invoices"
             autoComplete="off"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            aria-label="Search invoices"
+            onFocus={() => setIsSearchFocused(true)}
+            onBlur={() => setIsSearchFocused(false)}
+            onKeyDown={handleSearchKeyDown}
+            aria-label="Search by vendor, invoice number, GSTIN, amount or date"
           />
-          <kbd>/</kbd>
-        </label>
+          {search ? (
+            <button
+              type="button"
+              className="search-clear-btn"
+              onClick={() => {
+                setSearch('');
+                searchInputRef.current?.focus();
+              }}
+              aria-label="Clear search"
+              title="Clear search"
+            >
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                <path d="M4 4l8 8M12 4l-8 8" />
+              </svg>
+            </button>
+          ) : !isSearchFocused ? (
+            <kbd aria-hidden="true">/</kbd>
+          ) : null}
+        </div>
 
         {/* Active Filter Chips */}
         {chipItems.length > 0 && (
@@ -556,13 +592,13 @@ export const Queue: React.FC<QueueProps> = ({
 
       {/* Queue Filter & Sort Sub-bar */}
       <div className="inbox-subbar" aria-label="Queue sorting controls">
-        <span className="inbox-subbar-count">
+        <span className="inbox-subbar-count" aria-live="polite">
           {isFiltering ? (
             <span className="filtering-badge-indicator">
               <span className="pulse-mini" /> Updating...
             </span>
           ) : (
-            `${sorted.length} ${sorted.length === 1 ? 'document' : 'documents'}`
+            `${sorted.length} ${sorted.length === 1 ? 'document' : 'documents'}${activeFilterCount > 0 ? ' in current filters' : ''}`
           )}
         </span>
         <div className="inbox-sort-wrap">
@@ -709,12 +745,23 @@ export const Queue: React.FC<QueueProps> = ({
               </li>
               {group.items.map((inv) => {
                 const isSelected = inv.id === selectedId;
+                const matchResult = search.trim()
+                  ? matchesInvoice(inv, filter, activeFiltersMap, search, activeFilters.dateBasis)
+                  : null;
+                const isVendorMatch = matchResult?.matched && matchResult.field === 'vendor_name';
+                const isInvoiceNumMatch = matchResult?.matched && matchResult.field === 'invoice_number';
+                const showUnderlineMatch =
+                  matchResult?.matched &&
+                  matchResult.field &&
+                  matchResult.field !== 'vendor_name' &&
+                  matchResult.field !== 'invoice_number' &&
+                  matchResult.field !== 'id';
 
                 return (
                   <li
                     key={inv.id}
                     data-id={inv.id}
-                    className="row"
+                    className={`row ${showUnderlineMatch ? 'has-match-feedback' : ''}`}
                     role="option"
                     tabIndex={0}
                     aria-selected={isSelected}
@@ -739,14 +786,19 @@ export const Queue: React.FC<QueueProps> = ({
                         aria-label="Needs review"
                       />
                     ) : (
-                      <span aria-hidden="true" />
+                      <span className="row-dot-placeholder" aria-hidden="true" />
                     )}
                     <span className="row-vendor" title={inv.vendor_name}>
-                      {inv.vendor_name || 'Unknown Vendor'}
+                      {isVendorMatch
+                        ? renderHighlightedText(inv.vendor_name || 'Unknown Vendor', search)
+                        : (inv.vendor_name || 'Unknown Vendor')}
                     </span>
                     <span className="row-amt">{formatMoney(inv.total, inv.currency)}</span>
                     <span className="row-ref">
-                      #{inv.invoice_number || 'UNKNOWN'}
+                      #
+                      {isInvoiceNumMatch
+                        ? renderHighlightedText(inv.invoice_number || 'UNKNOWN', search)
+                        : (inv.invoice_number || 'UNKNOWN')}
                       {inv.rejected ? (
                         <span className="row-rejected-tag"> · Rejected</span>
                       ) : inv.is_duplicate ? (
@@ -764,6 +816,20 @@ export const Queue: React.FC<QueueProps> = ({
                       ) : null}
                     </span>
                     <span className="row-date">{formatDisplayDate(inv.invoice_date)}</span>
+                    {showUnderlineMatch && (
+                      <div className="row-match-line">
+                        <span className="row-match-label">
+                          <svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+                            <circle cx="7" cy="7" r="4.5" />
+                            <path d="M10.5 10.5L14 14" strokeLinecap="round" />
+                          </svg>
+                          {matchResult?.matchedLabel} ·
+                        </span>
+                        <span className="row-match-val">
+                          {renderHighlightedText(matchResult?.matchedValue || '', search)}
+                        </span>
+                      </div>
+                    )}
                   </li>
                 );
               })}
@@ -772,12 +838,23 @@ export const Queue: React.FC<QueueProps> = ({
         ) : (
           sorted.map((inv) => {
             const isSelected = inv.id === selectedId;
+            const matchResult = search.trim()
+              ? matchesInvoice(inv, filter, activeFiltersMap, search, activeFilters.dateBasis)
+              : null;
+            const isVendorMatch = matchResult?.matched && matchResult.field === 'vendor_name';
+            const isInvoiceNumMatch = matchResult?.matched && matchResult.field === 'invoice_number';
+            const showUnderlineMatch =
+              matchResult?.matched &&
+              matchResult.field &&
+              matchResult.field !== 'vendor_name' &&
+              matchResult.field !== 'invoice_number' &&
+              matchResult.field !== 'id';
 
             return (
               <li
                 key={inv.id}
                 data-id={inv.id}
-                className="row"
+                className={`row ${showUnderlineMatch ? 'has-match-feedback' : ''}`}
                 role="option"
                 tabIndex={0}
                 aria-selected={isSelected}
@@ -802,14 +879,19 @@ export const Queue: React.FC<QueueProps> = ({
                     aria-label="Needs review"
                   />
                 ) : (
-                  <span aria-hidden="true" />
+                  <span className="row-dot-placeholder" aria-hidden="true" />
                 )}
                 <span className="row-vendor" title={inv.vendor_name}>
-                  {inv.vendor_name || 'Unknown Vendor'}
+                  {isVendorMatch
+                    ? renderHighlightedText(inv.vendor_name || 'Unknown Vendor', search)
+                    : (inv.vendor_name || 'Unknown Vendor')}
                 </span>
                 <span className="row-amt">{formatMoney(inv.total, inv.currency)}</span>
                 <span className="row-ref">
-                  #{inv.invoice_number || 'UNKNOWN'}
+                  #
+                  {isInvoiceNumMatch
+                    ? renderHighlightedText(inv.invoice_number || 'UNKNOWN', search)
+                    : (inv.invoice_number || 'UNKNOWN')}
                   {inv.rejected ? (
                     <span className="row-rejected-tag"> · Rejected</span>
                   ) : inv.is_duplicate ? (
@@ -827,6 +909,20 @@ export const Queue: React.FC<QueueProps> = ({
                   ) : null}
                 </span>
                 <span className="row-date">{formatDisplayDate(inv.invoice_date)}</span>
+                {showUnderlineMatch && (
+                  <div className="row-match-line">
+                    <span className="row-match-label">
+                      <svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+                        <circle cx="7" cy="7" r="4.5" />
+                        <path d="M10.5 10.5L14 14" strokeLinecap="round" />
+                      </svg>
+                      {matchResult?.matchedLabel} ·
+                    </span>
+                    <span className="row-match-val">
+                      {renderHighlightedText(matchResult?.matchedValue || '', search)}
+                    </span>
+                  </div>
+                )}
               </li>
             );
           })
