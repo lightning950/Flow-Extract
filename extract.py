@@ -22,7 +22,7 @@ from google.genai import types
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, ValidationError, model_validator
 from ingest import IngestedFile, ingest_all_samples
-from validate import ValidationIssue, validate_invoice, validate_invoice_detailed
+from validate import ValidationIssue, validate_invoice, validate_invoice_detailed, compute_needs_review
 from audit_log import append_event
 load_dotenv()  # reads .env and sets os.environ from it
 
@@ -339,9 +339,11 @@ def extract_invoice(ingested: IngestedFile) -> ExtractionResult | None:
         result.imported_at = datetime.now(timezone.utc).isoformat()
     issues, rule_results = validate_invoice_detailed(result.invoice)
     result.validation_issues = issues
-    has_low_confidence = any(fc.confidence == "low" for fc in result.field_confidences)
-    has_validation_error = any(i.severity == "error" for i in result.validation_issues)
-    result.needs_review = has_low_confidence or has_validation_error
+    result.needs_review = compute_needs_review(
+        result.validation_issues,
+        result.field_confidences,
+        result.human_reviewed,
+    )
     return result
 
 def run_extraction():

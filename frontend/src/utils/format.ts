@@ -29,6 +29,28 @@ const MONTH_NAMES = [
   'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
 ];
 
+const MONTH_FULL_NAMES = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+];
+
+/**
+ * Extracts human-readable month group key ("October 2026") from ISO date string
+ * using pure string regex to avoid timezone-induced month shifts.
+ */
+export const getMonthGroupHeader = (dateStr?: string | null): string => {
+  if (!dateStr || typeof dateStr !== 'string') return 'No date';
+  const clean = dateStr.trim();
+  const match = clean.match(/^(\d{4})[/-](\d{1,2})/);
+  if (!match) return 'No date';
+
+  const year = match[1];
+  const monthNum = parseInt(match[2], 10);
+  if (isNaN(monthNum) || monthNum < 1 || monthNum > 12) return 'No date';
+
+  return `${MONTH_FULL_NAMES[monthNum - 1]} ${year}`;
+};
+
 export const formatDisplayDate = (dateStr?: string | null): string => {
   if (!dateStr || dateStr.trim() === '—' || dateStr.trim() === '') return '—';
   const ts = parseInvoiceTimestamp(dateStr);

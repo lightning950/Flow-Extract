@@ -14,7 +14,7 @@ from typing import Any
 
 import pandas as pd
 from extract import ExtractionResult
-from validate import validate_invoice
+from validate import validate_invoice, compute_needs_review
 
 ROOT_DIR = Path(__file__).resolve().parent
 SAMPLES_DIR = ROOT_DIR / "samples"
@@ -74,7 +74,11 @@ def load_results() -> list[tuple[Path | None, Path, ExtractionResult]]:
                 current_id=json_path.stem,
                 current_mtime=json_path.stat().st_mtime if json_path.exists() else None,
             )
-            fresh_needs_review = any(i.severity == "error" for i in fresh_issues)
+            fresh_needs_review = compute_needs_review(
+                fresh_issues,
+                result.field_confidences,
+                result.human_reviewed,
+            )
             if fresh_needs_review != result.needs_review or len(fresh_issues) != len(result.validation_issues):
                 result.validation_issues = fresh_issues
                 result.needs_review = fresh_needs_review
@@ -111,8 +115,11 @@ def compute_kpis(results: list[tuple[Path | None, Path, ExtractionResult]]) -> d
 
     rejected_count = sum(1 for _, _, r in results if getattr(r, "rejected", False))
     needs_review = sum(1 for _, _, r in results if r.needs_review and not getattr(r, "rejected", False))
-    auto_approved = sum(1 for _, _, r in results if not r.needs_review and not getattr(r, "rejected", False))
-    stp_rate = ((total_docs - needs_review) / total_docs * 100) if total_docs > 0 else 0.0
+    auto_approved = sum(
+        1 for _, _, r in results
+        if not r.needs_review and not getattr(r, "rejected", False) and not getattr(r, "human_reviewed", False)
+    )
+    stp_rate = ((auto_approved) / total_docs * 100) if total_docs > 0 else 0.0
 
     spend_inr = 0.0
     spend_usd = 0.0
@@ -297,8 +304,10 @@ def save_correction(
         current_id=json_path.stem,
     )
     corrected_result.human_reviewed = True
-    corrected_result.needs_review = any(
-        i.severity == "error" for i in corrected_result.validation_issues
+    corrected_result.needs_review = compute_needs_review(
+        corrected_result.validation_issues,
+        corrected_result.field_confidences,
+        corrected_result.human_reviewed,
     )
     json_path.write_text(corrected_result.model_dump_json(indent=2), encoding="utf-8")
     return corrected_result

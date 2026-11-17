@@ -137,10 +137,44 @@ export function matchesInvoice(
   // 2. Search Text (case-insensitive substring match)
   const cleanSearch = searchText.trim().toLowerCase();
   if (cleanSearch) {
+    // 2a. Vendor name, invoice number, document id
     const vMatch = (item.vendor_name || '').toLowerCase().includes(cleanSearch);
     const nMatch = (item.invoice_number || '').toLowerCase().includes(cleanSearch);
     const idMatch = item.id.toLowerCase().includes(cleanSearch);
-    if (!vMatch && !nMatch && !idMatch) return false;
+
+    // 2b. GSTIN (uppercase, whitespace stripped)
+    const searchGstin = cleanSearch.toUpperCase().replace(/\s+/g, '');
+    const vGstinMatch = item.vendor_gstin
+      ? item.vendor_gstin.toUpperCase().replace(/\s+/g, '').includes(searchGstin)
+      : false;
+    const cGstinMatch = item.customer_gstin
+      ? item.customer_gstin.toUpperCase().replace(/\s+/g, '').includes(searchGstin)
+      : false;
+
+    // 2c. Amount matching (strip commas, spaces, currency symbols like ₹, $, RM, €, £, INR, USD, etc.)
+    // Require 3+ characters for amount matching to avoid trivial 1-2 digit false-positives
+    const searchAmountClean = cleanSearch.replace(/[₹$€£\s,]|rm|inr|usd|myr|eur/gi, '');
+    let amtMatch = false;
+    if (searchAmountClean.length >= 3 && /^\d+(\.\d+)?$/.test(searchAmountClean)) {
+      if (item.total !== null && item.total !== undefined) {
+        const totalStr = String(item.total);
+        const totalFixed = item.total.toFixed(2);
+        amtMatch = totalStr.includes(searchAmountClean) || totalFixed.includes(searchAmountClean);
+      }
+    }
+
+    // 2d. Date matching (displayed format "17 Oct 2025", raw format, and ISO YYYY-MM-DD)
+    const dispDate = item.invoice_date ? formatDisplayDate(item.invoice_date).toLowerCase() : '';
+    const rawDate = (item.raw_invoice_date || '').toLowerCase();
+    const isoDate = (item.invoice_date || '').toLowerCase();
+    const dateMatch =
+      dispDate.includes(cleanSearch) ||
+      rawDate.includes(cleanSearch) ||
+      isoDate.includes(cleanSearch);
+
+    if (!vMatch && !nMatch && !idMatch && !vGstinMatch && !cGstinMatch && !amtMatch && !dateMatch) {
+      return false;
+    }
   }
 
   // 3. Active Filters (Different fields are AND; values within field are OR)

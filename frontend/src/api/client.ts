@@ -1,5 +1,5 @@
 import axios from 'axios';
-import type { KPIs, InvoiceSummaryItem, InvoiceDetailResponse, InvoiceData, AuditEvent } from '../types';
+import type { KPIs, InvoiceSummaryItem, InvoiceDetailResponse, InvoiceData, AuditEvent, FieldConfidence, ConfidenceNote } from '../types';
 
 const api = axios.create({
   baseURL: '/api',
@@ -41,11 +41,21 @@ export const addInvoiceNote = async (id: string, text: string): Promise<AuditEve
 export const saveInvoiceCorrection = async (
   id: string,
   invoiceData: InvoiceData,
-  approve?: boolean
-): Promise<{ status: string; needs_review: boolean; human_reviewed: boolean; invoice: InvoiceData; humanized_issues: any[] }> => {
+  approve?: boolean,
+  confirmedFields?: string[]
+): Promise<{
+  status: string;
+  needs_review: boolean;
+  human_reviewed: boolean;
+  invoice: InvoiceData;
+  humanized_issues: any[];
+  field_confidences?: FieldConfidence[];
+  confidence_notes?: ConfidenceNote[];
+}> => {
   const payload = {
     ...invoiceData,
     ...(approve ? { __approve: true } : {}),
+    ...(confirmedFields && confirmedFields.length > 0 ? { confirmed_fields: confirmedFields } : {}),
   };
   const { data } = await api.post(`/invoices/${id}`, payload);
   return data;

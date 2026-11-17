@@ -26,6 +26,7 @@ from pydantic import BaseModel
 
 from api.explainers import humanize_confidence_warning, humanize_issue
 from audit_log import append_event, get_events
+from review_policy import GATING_CONFIDENCE_FIELDS, compute_needs_review
 from extract import ExtractionResult, Invoice, extract_invoice
 from ingest import ingest_file, parse_eml_text
 from validate import validate_invoice, validate_invoice_detailed
@@ -114,6 +115,16 @@ def list_invoices(
         is_duplicate = False if is_rejected else any(getattr(i, "check", None) == "duplicate_invoice" for i in res.validation_issues)
         inv_date_str = inv.invoice_date.isoformat() if hasattr(inv.invoice_date, "isoformat") else (str(inv.invoice_date) if inv.invoice_date else None)
 
+        fc_list = getattr(res, "field_confidences", []) or []
+        low_conf = sum(
+            1 for fc in fc_list
+            if str(getattr(fc, "confidence", None) or (fc.get("confidence") if isinstance(fc, dict) else "")).lower() == "low"
+        )
+        med_conf = sum(
+            1 for fc in fc_list
+            if str(getattr(fc, "confidence", None) or (fc.get("confidence") if isinstance(fc, dict) else "")).lower() == "medium"
+        )
+
         items.append({
             "id": json_path.stem,
             "vendor_name": inv.vendor_name or "Unknown Vendor",
@@ -129,6 +140,10 @@ def list_invoices(
             "rejected": is_rejected,
             "rejection_reason": rejection_reason,
             "issues_count": len(res.validation_issues),
+            "low_confidence_count": low_conf,
+            "medium_confidence_count": med_conf,
+            "vendor_gstin": getattr(inv, "vendor_gstin", None),
+            "customer_gstin": getattr(inv, "customer_gstin", None),
             "source_type": source_type,
             "is_duplicate": is_duplicate,
         })
@@ -190,7 +205,11 @@ def get_invoice_detail(invoice_id: str):
             current_id=invoice_id,
             current_mtime=current_mtime,
         )
-        fresh_needs_review = any(i.severity == "error" for i in fresh_issues)
+        fresh_needs_review = compute_needs_review(
+            fresh_issues,
+            res.field_confidences,
+            res.human_reviewed,
+        )
         if fresh_needs_review != res.needs_review or len(fresh_issues) != len(res.validation_issues):
             res.validation_issues = fresh_issues
             res.needs_review = fresh_needs_review
@@ -206,7 +225,7 @@ def get_invoice_detail(invoice_id: str):
     confidence_notes = [
         humanize_confidence_warning(fc)
         for fc in res.field_confidences
-        if fc.confidence == "low"
+        if str(getattr(fc, "confidence", "")).lower() == "low"
     ]
 
     # 3. Detect document preview metadata
@@ -251,6 +270,7 @@ def get_invoice_detail(invoice_id: str):
         "validation_issues": [i.model_dump() for i in res.validation_issues],
         "humanized_issues": humanized_issues,
         "confidence_notes": confidence_notes,
+        "field_confidences": [fc.model_dump() for fc in res.field_confidences],
     }
 
 
@@ -321,10 +341,12 @@ async def upload_invoice(file: UploadFile = File(...)):
                 current_mtime=time.time(),
             )
             extraction_result.validation_issues = issues
-            extraction_result.needs_review = any(
-                i.severity == "error" for i in extraction_result.validation_issues
-            )
             extraction_result.human_reviewed = False
+            extraction_result.needs_review = compute_needs_review(
+                extraction_result.validation_issues,
+                extraction_result.field_confidences,
+                extraction_result.human_reviewed,
+            )
             if not extraction_result.imported_at:
                 extraction_result.imported_at = datetime.now(timezone.utc).isoformat()
 
@@ -433,7 +455,11 @@ def reject_invoice(invoice_id: str, body: RejectRequest = RejectRequest()):
                     current_mtime=other_path.stat().st_mtime if other_path.exists() else None,
                 )
                 o_res.validation_issues = fresh
-                o_res.needs_review = any(i.severity == "error" for i in fresh)
+                o_res.needs_review = compute_needs_review(
+                    fresh,
+                    o_res.field_confidences,
+                    o_res.human_reviewed,
+                )
                 other_path.write_text(o_res.model_dump_json(indent=2), encoding="utf-8")
         except Exception:
             pass
@@ -465,7 +491,11 @@ def restore_invoice(invoice_id: str):
         current_mtime=json_path.stat().st_mtime if json_path.exists() else None,
     )
     res.validation_issues = fresh_issues
-    res.needs_review = any(i.severity == "error" for i in fresh_issues)
+    res.needs_review = compute_needs_review(
+        fresh_issues,
+        res.field_confidences,
+        res.human_reviewed,
+    )
     json_path.write_text(res.model_dump_json(indent=2), encoding="utf-8")
 
     # Record immutable audit events
@@ -503,7 +533,11 @@ def restore_invoice(invoice_id: str):
             )
             if len(fresh) != len(o_res.validation_issues):
                 o_res.validation_issues = fresh
-                o_res.needs_review = any(i.severity == "error" for i in fresh)
+                o_res.needs_review = compute_needs_review(
+                    fresh,
+                    o_res.field_confidences,
+                    o_res.human_reviewed,
+                )
                 other_path.write_text(o_res.model_dump_json(indent=2), encoding="utf-8")
         except Exception:
             pass
@@ -522,13 +556,45 @@ def update_invoice(invoice_id: str, payload: dict[str, Any]):
         raise HTTPException(status_code=404, detail="Invoice record not found")
 
     force_approve = payload.pop("__approve", False)
+    confirmed_fields = payload.pop("confirmed_fields", [])
+    if isinstance(confirmed_fields, list):
+        confirmed_fields_set = set(confirmed_fields)
+    else:
+        confirmed_fields_set = set()
 
     current_data = json.loads(json_path.read_text(encoding="utf-8"))
     result = ExtractionResult(**current_data)
+    old_inv = result.invoice
 
     # Reconstruct updated Invoice
     updated_inv = Invoice(**payload)
     result.invoice = updated_inv
+
+    # Resolve low-confidence flags for fields that were edited or explicitly confirmed
+    edited_fields: list[str] = []
+    confirmed_logged: list[str] = []
+    for fc in result.field_confidences:
+        if str(getattr(fc, "confidence", "")).lower() == "low":
+            f_name = fc.field
+            if f_name in confirmed_fields_set:
+                fc.confidence = "high"
+                fc.reason = "Confirmed by reviewer"
+                confirmed_logged.append(f_name)
+            else:
+                old_val = getattr(old_inv, f_name, None)
+                new_val = payload.get(f_name, None)
+                # If field value was changed, mark as corrected
+                if str(old_val or "").strip() != str(new_val or "").strip():
+                    fc.confidence = "high"
+                    fc.reason = "Corrected by reviewer"
+                    edited_fields.append(f_name)
+
+    # human_reviewed becomes true only when no gating low-confidence flags remain
+    has_remaining_gating = any(
+        str(getattr(fc, "confidence", "")).lower() == "low" and fc.field in GATING_CONFIDENCE_FIELDS
+        for fc in result.field_confidences
+    )
+    result.human_reviewed = not has_remaining_gating
 
     existing_index = _get_existing_invoices_index(exclude_id=invoice_id)
     saved_result = save_correction(json_path, result, existing_invoices=existing_index)
@@ -549,6 +615,22 @@ def update_invoice(invoice_id: str, payload: dict[str, Any]):
         except Exception as e:
             print(f"[Audit Warning] Failed to log approve event: {e}")
     else:
+        # Audit event for cleared confidence flags if any were edited or confirmed
+        if edited_fields or confirmed_logged:
+            try:
+                append_event(
+                    invoice_id,
+                    "confidence_cleared",
+                    actor="local user",
+                    payload={
+                        "edited_fields": edited_fields,
+                        "confirmed_fields": confirmed_logged,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
+            except Exception as e:
+                print(f"[Audit Warning] Failed to log confidence_cleared event: {e}")
+
         try:
             _, update_rules = validate_invoice_detailed(
                 saved_result.invoice,
@@ -565,12 +647,19 @@ def update_invoice(invoice_id: str, payload: dict[str, Any]):
             print(f"[Audit Warning] Failed to log update validated event: {e}")
 
     humanized_issues = [humanize_issue(i, saved_result.invoice) for i in saved_result.validation_issues]
+    confidence_notes = [
+        humanize_confidence_warning(fc)
+        for fc in saved_result.field_confidences
+        if str(getattr(fc, "confidence", "")).lower() == "low"
+    ]
 
     return {
         "status": "success",
         "needs_review": saved_result.needs_review,
         "human_reviewed": saved_result.human_reviewed,
         "invoice": saved_result.invoice.model_dump(),
+        "field_confidences": [fc.model_dump() for fc in saved_result.field_confidences],
+        "confidence_notes": confidence_notes,
         "humanized_issues": humanized_issues,
     }
 

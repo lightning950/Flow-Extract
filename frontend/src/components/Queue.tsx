@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import type { InvoiceSummaryItem, FilterState, InvoiceDetailResponse } from '../types';
 import { DEFAULT_FILTER_STATE } from '../types';
-import { formatMoney, parseInvoiceTimestamp, formatDisplayDate } from '../utils/format';
+import { formatMoney, parseInvoiceTimestamp, formatDisplayDate, getMonthGroupHeader } from '../utils/format';
 import { FilterPopover } from './FilterPopover';
 import { FilterChip } from './FilterChip';
 import {
@@ -13,13 +13,15 @@ import {
   getDateRangeForPreset,
   type RemovalSuggestion,
 } from '../utils/filterEngine';
+import {
+  type SortOption,
+  getTabDefaultSort,
+  loadQueuePreferences,
+  saveQueuePreferences,
+  sanitizeFilterState,
+} from '../utils/persistence';
 
-export type SortOption =
-  | 'DATE_DESC'
-  | 'DATE_ASC'
-  | 'AMOUNT_DESC'
-  | 'AMOUNT_ASC'
-  | 'VENDOR_ASC';
+export type { SortOption };
 
 /**
  * Compares currencies for grouped amount sorting:
@@ -86,12 +88,19 @@ export const Queue: React.FC<QueueProps> = ({
   onTargetDocHandled,
 }) => {
   const [search, setSearch] = useState('');
-  const [sortBy, setSortBy] = useState<SortOption>('DATE_DESC');
+  const [userSortBy, setUserSortBy] = useState<SortOption | null>(() => {
+    return loadQueuePreferences().sortBy;
+  });
+  const [activeFilters, setActiveFilters] = useState<FilterState>(() => {
+    return loadQueuePreferences().activeFilters;
+  });
   const [isDragOver, setIsDragOver] = useState(false);
-  const [activeFilters, setActiveFilters] = useState<FilterState>(DEFAULT_FILTER_STATE);
   const [isFilterOpen, setIsFilterOpen] = useState(false);
   const [focusField, setFocusField] = useState<string | null>(null);
   const [isFiltering, setIsFiltering] = useState(false);
+
+  // Compute effective sort: user choice if specified, otherwise tab-specific default
+  const effectiveSort: SortOption = userSortBy ?? getTabDefaultSort(filter);
 
   const availableCurrencies = useMemo(() => {
     const set = new Set<string>();
@@ -109,6 +118,18 @@ export const Queue: React.FC<QueueProps> = ({
     });
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [invoices]);
+
+  // On invoice list load/update: drop stale persisted filter values that no longer exist in data
+  useEffect(() => {
+    if (invoices.length > 0) {
+      setActiveFilters((prev) => sanitizeFilterState(prev, availableVendors, availableCurrencies));
+    }
+  }, [availableVendors, availableCurrencies, invoices.length]);
+
+  // Persist preferences (sortBy & activeFilters) whenever they change
+  useEffect(() => {
+    saveQueuePreferences({ sortBy: userSortBy, activeFilters });
+  }, [userSortBy, activeFilters]);
 
   const activeFiltersMap = useMemo(() => {
     return filterStateToActiveFilters(activeFilters);
@@ -278,21 +299,55 @@ export const Queue: React.FC<QueueProps> = ({
 
   const sorted = useMemo(() => {
     return [...filtered].sort((a, b) => {
-      if (sortBy === 'DATE_DESC') {
+      if (effectiveSort === 'CONFIDENCE_ASC') {
+        const lowA = a.low_confidence_count ?? 0;
+        const lowB = b.low_confidence_count ?? 0;
+        if (lowA !== lowB) return lowB - lowA;
+
+        const issA = a.issues_count ?? 0;
+        const issB = b.issues_count ?? 0;
+        if (issA !== issB) return issB - issA;
+
+        const medA = a.medium_confidence_count ?? 0;
+        const medB = b.medium_confidence_count ?? 0;
+        if (medA !== medB) return medB - medA;
+
         const timeA = parseInvoiceTimestamp(a.invoice_date);
         const timeB = parseInvoiceTimestamp(b.invoice_date);
         if (timeA !== timeB) return timeB - timeA;
-        return (a.vendor_name || '').localeCompare(b.vendor_name || '');
+
+        return a.id.localeCompare(b.id);
       }
-      if (sortBy === 'DATE_ASC') {
+      if (effectiveSort === 'IMPORTED_DESC') {
+        const timeA = a.imported_at ? Date.parse(a.imported_at) : 0;
+        const timeB = b.imported_at ? Date.parse(b.imported_at) : 0;
+        if (timeA !== timeB) return timeB - timeA;
+
+        const invDateA = parseInvoiceTimestamp(a.invoice_date);
+        const invDateB = parseInvoiceTimestamp(b.invoice_date);
+        if (invDateA !== invDateB) return invDateB - invDateA;
+
+        return a.id.localeCompare(b.id);
+      }
+      if (effectiveSort === 'DATE_DESC') {
+        const timeA = parseInvoiceTimestamp(a.invoice_date);
+        const timeB = parseInvoiceTimestamp(b.invoice_date);
+        if (timeA !== timeB) return timeB - timeA;
+        const vDiff = (a.vendor_name || '').localeCompare(b.vendor_name || '');
+        if (vDiff !== 0) return vDiff;
+        return a.id.localeCompare(b.id);
+      }
+      if (effectiveSort === 'DATE_ASC') {
         const timeA = parseInvoiceTimestamp(a.invoice_date);
         const timeB = parseInvoiceTimestamp(b.invoice_date);
         if (timeA === 0 && timeB !== 0) return 1;
         if (timeB === 0 && timeA !== 0) return -1;
         if (timeA !== timeB) return timeA - timeB;
-        return (a.vendor_name || '').localeCompare(b.vendor_name || '');
+        const vDiff = (a.vendor_name || '').localeCompare(b.vendor_name || '');
+        if (vDiff !== 0) return vDiff;
+        return a.id.localeCompare(b.id);
       }
-      if (sortBy === 'AMOUNT_DESC') {
+      if (effectiveSort === 'AMOUNT_DESC') {
         const currDiff = compareCurrencies(a.currency, b.currency);
         if (currDiff !== 0) return currDiff;
         const amtA = a.total ?? 0;
@@ -301,9 +356,9 @@ export const Queue: React.FC<QueueProps> = ({
         const timeA = parseInvoiceTimestamp(a.invoice_date);
         const timeB = parseInvoiceTimestamp(b.invoice_date);
         if (timeA !== timeB) return timeB - timeA;
-        return (a.vendor_name || '').localeCompare(b.vendor_name || '');
+        return a.id.localeCompare(b.id);
       }
-      if (sortBy === 'AMOUNT_ASC') {
+      if (effectiveSort === 'AMOUNT_ASC') {
         const currDiff = compareCurrencies(a.currency, b.currency);
         if (currDiff !== 0) return currDiff;
         const amtA = a.total ?? 0;
@@ -312,16 +367,48 @@ export const Queue: React.FC<QueueProps> = ({
         const timeA = parseInvoiceTimestamp(a.invoice_date);
         const timeB = parseInvoiceTimestamp(b.invoice_date);
         if (timeA !== timeB) return timeB - timeA;
-        return (a.vendor_name || '').localeCompare(b.vendor_name || '');
+        return a.id.localeCompare(b.id);
       }
-      if (sortBy === 'VENDOR_ASC') {
+      if (effectiveSort === 'VENDOR_ASC') {
         const vA = (a.vendor_name || '').toLowerCase();
         const vB = (b.vendor_name || '').toLowerCase();
-        return vA.localeCompare(vB);
+        const vDiff = vA.localeCompare(vB);
+        if (vDiff !== 0) return vDiff;
+        const timeA = parseInvoiceTimestamp(a.invoice_date);
+        const timeB = parseInvoiceTimestamp(b.invoice_date);
+        if (timeA !== timeB) return timeB - timeA;
+        return a.id.localeCompare(b.id);
       }
-      return 0;
+      return a.id.localeCompare(b.id);
     });
-  }, [filtered, sortBy]);
+  }, [filtered, effectiveSort]);
+
+  // Group by month ONLY when sorted by date (newest or oldest)
+  const monthGroups = useMemo(() => {
+    if (effectiveSort !== 'DATE_DESC' && effectiveSort !== 'DATE_ASC') {
+      return null;
+    }
+    const groups: { header: string; items: InvoiceSummaryItem[] }[] = [];
+    let currentHeader = '';
+    let currentItems: InvoiceSummaryItem[] = [];
+
+    for (const item of sorted) {
+      const header = getMonthGroupHeader(item.invoice_date);
+      if (header !== currentHeader) {
+        if (currentItems.length > 0) {
+          groups.push({ header: currentHeader, items: currentItems });
+        }
+        currentHeader = header;
+        currentItems = [item];
+      } else {
+        currentItems.push(item);
+      }
+    }
+    if (currentItems.length > 0) {
+      groups.push({ header: currentHeader, items: currentItems });
+    }
+    return groups;
+  }, [sorted, effectiveSort]);
 
   const needsReviewCount = invoices.filter((i) => i.needs_review && !i.rejected).length;
   const approvedCount = invoices.filter((i) => !i.needs_review && !i.rejected).length;
@@ -359,7 +446,7 @@ export const Queue: React.FC<QueueProps> = ({
           <input
             id="search-input"
             type="search"
-            placeholder="Search vendor or invoice #"
+            placeholder="Search vendor, invoice #, GSTIN, amount, date..."
             autoComplete="off"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
@@ -475,10 +562,15 @@ export const Queue: React.FC<QueueProps> = ({
           <select
             id="inbox-sort-select"
             className="inbox-sort-select"
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as SortOption)}
+            value={effectiveSort}
+            onChange={(e) => {
+              const val = e.target.value as SortOption;
+              setUserSortBy(val);
+            }}
             aria-label="Sort queue by"
           >
+            <option value="CONFIDENCE_ASC">Lowest Confidence</option>
+            <option value="IMPORTED_DESC">Recently Imported</option>
             <option value="DATE_DESC">Date (Newest)</option>
             <option value="DATE_ASC">Date (Oldest)</option>
             <option value="AMOUNT_DESC">Amount (High to Low)</option>
@@ -600,6 +692,75 @@ export const Queue: React.FC<QueueProps> = ({
               <p className="empty-state-desc">No invoices found in this view.</p>
             )}
           </li>
+        ) : monthGroups ? (
+          monthGroups.map((group) => (
+            <React.Fragment key={group.header}>
+              <li className="list-group-header" aria-hidden="true">
+                <span>{group.header}</span>
+                <span className="list-group-count">({group.items.length})</span>
+              </li>
+              {group.items.map((inv) => {
+                const isSelected = inv.id === selectedId;
+
+                return (
+                  <li
+                    key={inv.id}
+                    data-id={inv.id}
+                    className="row"
+                    role="option"
+                    tabIndex={0}
+                    aria-selected={isSelected}
+                    onClick={() => onSelect(inv.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onSelect(inv.id);
+                      }
+                    }}
+                  >
+                    {inv.rejected ? (
+                      <span
+                        className="row-dot rejected"
+                        title="Rejected invoice"
+                        aria-label="Rejected invoice"
+                      />
+                    ) : inv.needs_review ? (
+                      <span
+                        className="row-dot"
+                        title="Needs review"
+                        aria-label="Needs review"
+                      />
+                    ) : (
+                      <span aria-hidden="true" />
+                    )}
+                    <span className="row-vendor" title={inv.vendor_name}>
+                      {inv.vendor_name || 'Unknown Vendor'}
+                    </span>
+                    <span className="row-amt">{formatMoney(inv.total, inv.currency)}</span>
+                    <span className="row-ref">
+                      #{inv.invoice_number || 'UNKNOWN'}
+                      {inv.rejected ? (
+                        <span className="row-rejected-tag"> · Rejected</span>
+                      ) : inv.is_duplicate ? (
+                        <span className="row-dup-tag"> · Duplicate</span>
+                      ) : null}
+                      {!inv.rejected && inv.low_confidence_count && inv.low_confidence_count > 0 ? (
+                        <span className="row-uncertain-pill" title={`${inv.low_confidence_count} low-confidence field(s)`}>
+                          <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+                            <path d="M8 2.2l6 10.6H2z" strokeLinejoin="round" />
+                            <path d="M8 6.5v3" strokeLinecap="round" />
+                            <circle cx="8" cy="11.3" r=".85" fill="currentColor" />
+                          </svg>
+                          <span>{inv.low_confidence_count} uncertain</span>
+                        </span>
+                      ) : null}
+                    </span>
+                    <span className="row-date">{formatDisplayDate(inv.invoice_date)}</span>
+                  </li>
+                );
+              })}
+            </React.Fragment>
+          ))
         ) : (
           sorted.map((inv) => {
             const isSelected = inv.id === selectedId;
@@ -645,6 +806,16 @@ export const Queue: React.FC<QueueProps> = ({
                     <span className="row-rejected-tag"> · Rejected</span>
                   ) : inv.is_duplicate ? (
                     <span className="row-dup-tag"> · Duplicate</span>
+                  ) : null}
+                  {!inv.rejected && inv.low_confidence_count && inv.low_confidence_count > 0 ? (
+                    <span className="row-uncertain-pill" title={`${inv.low_confidence_count} low-confidence field(s)`}>
+                      <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+                        <path d="M8 2.2l6 10.6H2z" strokeLinejoin="round" />
+                        <path d="M8 6.5v3" strokeLinecap="round" />
+                        <circle cx="8" cy="11.3" r=".85" fill="currentColor" />
+                      </svg>
+                      <span>{inv.low_confidence_count} uncertain</span>
+                    </span>
                   ) : null}
                 </span>
                 <span className="row-date">{formatDisplayDate(inv.invoice_date)}</span>

@@ -20,6 +20,7 @@ from datetime import date, timedelta
 from typing import TYPE_CHECKING, Callable, Literal, Optional
 from dateutil import parser as date_parser
 from pydantic import BaseModel
+from review_policy import GATING_CONFIDENCE_FIELDS, compute_needs_review
 
 if TYPE_CHECKING:
     from extract import Invoice

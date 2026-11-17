@@ -16,11 +16,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { InvoiceSummaryItem } from '../types/index.ts';
 import {
+  matchesInvoice,
   filterInvoices,
   getRemovalSuggestions,
   getChipDataForField,
   type ActiveFilters,
 } from './filterEngine.ts';
+import {
+  getTabDefaultSort,
+  sanitizeFilterState,
+} from './persistence.ts';
 
 const mockInvoices: InvoiceSummaryItem[] = [
   {
@@ -36,6 +41,7 @@ const mockInvoices: InvoiceSummaryItem[] = [
     rejected: false,
     issues_count: 0,
     source_type: 'pdf',
+    vendor_gstin: '07AABCB1234F1Z1',
   },
   {
     id: 'inv-2',
@@ -324,4 +330,72 @@ test('Chip Data: +N overflow formatting and tooltip generation', () => {
     multiple.fullTooltip,
     'Anbagam Rehabilitation Centre, Anthropic, PBC, Epic Games'
   );
+});
+
+test('Search Normalization: GSTIN case-insensitive and whitespace stripping', () => {
+  const inv = mockInvoices[0]; // vendor_gstin: '07AABCB1234F1Z1'
+  // Lowercase with spaces
+  assert.equal(matchesInvoice(inv, 'ALL', {}, ' 07 aabcb 1234f1z1 '), true);
+  // Partial substring
+  assert.equal(matchesInvoice(inv, 'ALL', {}, 'aabcb1234'), true);
+  // Non-matching GSTIN
+  assert.equal(matchesInvoice(inv, 'ALL', {}, '29ABCDE1234F1Z5'), false);
+});
+
+test('Search Normalization: Amounts stripped of currency symbols, commas, and requiring 3+ chars', () => {
+  const inv = mockInvoices[0]; // total: 2500
+  // With rupee symbol and comma
+  assert.equal(matchesInvoice(inv, 'ALL', {}, '₹ 2,500'), true);
+  // With dollar symbol
+  assert.equal(matchesInvoice(inv, 'ALL', {}, '$2500'), true);
+  // With currency code
+  assert.equal(matchesInvoice(inv, 'ALL', {}, 'INR 2500'), true);
+  // Exactly 3 chars
+  assert.equal(matchesInvoice(inv, 'ALL', {}, '500'), true);
+  // Less than 3 chars (e.g. '25') must NOT trigger amount matching to avoid false positives
+  assert.equal(matchesInvoice(inv, 'ALL', {}, '25'), false);
+});
+
+test('Search Normalization: Displayed and ISO date formats', () => {
+  const inv = mockInvoices[0]; // invoice_date: '2026-10-15' -> formatted: '15 Oct 2026'
+  // Displayed date format
+  assert.equal(matchesInvoice(inv, 'ALL', {}, '15 Oct 2026'), true);
+  // Month text
+  assert.equal(matchesInvoice(inv, 'ALL', {}, 'Oct 2026'), true);
+  // ISO format
+  assert.equal(matchesInvoice(inv, 'ALL', {}, '2026-10-15'), true);
+  // Non-matching date
+  assert.equal(matchesInvoice(inv, 'ALL', {}, '15 Nov 2026'), false);
+});
+
+test('Tab Default Sort: Nullable sortBy behavior', () => {
+  // Review tab defaults to Lowest Confidence First
+  assert.equal(getTabDefaultSort('NEEDS_REVIEW'), 'CONFIDENCE_ASC');
+  // Other tabs default to Date (Newest)
+  assert.equal(getTabDefaultSort('APPROVED'), 'DATE_DESC');
+  assert.equal(getTabDefaultSort('REJECTED'), 'DATE_DESC');
+  assert.equal(getTabDefaultSort('ALL'), 'DATE_DESC');
+});
+
+test('Persistence: Stale filter values dropped on load', () => {
+  const rawSaved = {
+    dateBasis: 'invoice_date',
+    datePreset: 'all',
+    vendors: ['Bharti Airtel Limited', 'Old Closed Vendor Inc'],
+    currency: 'SGD', // Not in current dataset
+    minAmount: '100',
+    maxAmount: '',
+  };
+
+  const availableVendors = ['Bharti Airtel Limited', 'Anthropic, PBC'];
+  const availableCurrencies = ['INR', 'USD', 'MYR'];
+
+  const sanitized = sanitizeFilterState(rawSaved, availableVendors, availableCurrencies);
+
+  // Stale vendor dropped
+  assert.deepEqual(sanitized.vendors, ['Bharti Airtel Limited']);
+  // Stale currency reset to 'ALL'
+  assert.equal(sanitized.currency, 'ALL');
+  // Valid amounts preserved
+  assert.equal(sanitized.minAmount, '100');
 });

@@ -50,6 +50,8 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
 }) => {
   const [tab, setTab] = useState<'review' | 'activity'>('review');
   const [formData, setFormData] = useState<Partial<InvoiceData>>({});
+  const [initialData, setInitialData] = useState<Partial<InvoiceData>>({});
+  const [confirmedFields, setConfirmedFields] = useState<Set<string>>(new Set());
   const [lineItems, setLineItems] = useState<LineItem[]>([]);
   const [isSaving, setIsSaving] = useState(false);
   const [commentText, setCommentText] = useState('');
@@ -62,7 +64,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
   useEffect(() => {
     if (invoice && invoice.invoice) {
       const inv = invoice.invoice;
-      setFormData({
+      const initial: Partial<InvoiceData> = {
         vendor_name: inv.vendor_name || '',
         vendor_gstin: inv.vendor_gstin || '',
         customer_gstin: inv.customer_gstin || '',
@@ -77,10 +79,33 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
         sgst: inv.sgst,
         igst: inv.igst,
         total: inv.total,
-      });
+      };
+      setFormData(initial);
+      setInitialData(initial);
+      setConfirmedFields(new Set());
       setLineItems(inv.line_items ? [...inv.line_items] : []);
     }
   }, [invoice]);
+
+  const isFieldFlagged = (field: string) => {
+    if (confirmedFields.has(field)) return false;
+    const fc = invoice?.field_confidences?.find((f) => f.field === field);
+    if (!fc || String(fc.confidence).toLowerCase() !== 'low') return false;
+    // Editing a flagged field clears its flag immediately
+    const currentVal = formData[field as keyof InvoiceData];
+    const origVal = initialData[field as keyof InvoiceData];
+    if (String(currentVal ?? '').trim() !== String(origVal ?? '').trim()) {
+      return false;
+    }
+    return true;
+  };
+
+  const getFieldNote = (field: string) => {
+    const note = invoice?.confidence_notes?.find((n) => n.field === field);
+    if (note && note.message) return note.message;
+    const fc = invoice?.field_confidences?.find((f) => f.field === field);
+    return fc?.reason || 'Extracted with low confidence. Please verify with document.';
+  };
 
   // Fetch audit events strictly from backend endpoint with race-condition prevention
   useEffect(() => {
@@ -162,13 +187,15 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
         ...formData,
         line_items: lineItems,
       };
-      const res = await saveInvoiceCorrection(invoice.id, payload);
+      const res = await saveInvoiceCorrection(invoice.id, payload, false, Array.from(confirmedFields));
       onUpdated({
         ...invoice,
         invoice: res.invoice,
         needs_review: res.needs_review,
         human_reviewed: res.human_reviewed,
         humanized_issues: res.humanized_issues || [],
+        field_confidences: res.field_confidences || invoice.field_confidences,
+        confidence_notes: res.confidence_notes || [],
       });
       onSaveToast?.();
     } catch (err) {
@@ -584,6 +611,29 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
               </div>
             )}
 
+            {/* Confidence Warning Alerts */}
+            {invoice.confidence_notes && invoice.confidence_notes.length > 0 && !invoice.human_reviewed && (
+              <div style={{ display: 'grid', gap: 'var(--sp-2)' }}>
+                {invoice.confidence_notes.map((cn, idx) => (
+                  <div key={idx} className="alert alert-warn" role="alert">
+                    <div className="alert-head">
+                      <span className="alert-icon" aria-hidden="true" style={{ color: 'var(--warn-fg)' }}>
+                        <svg viewBox="0 0 16 16">
+                          <path d="M8 2.2l6 10.6H2z" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+                          <path d="M8 6.5v3" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                          <circle cx="8" cy="11.3" r=".85" fill="currentColor" />
+                        </svg>
+                      </span>
+                      <div>
+                        <div className="alert-title" style={{ color: 'var(--warn-fg)' }}>{cn.title}</div>
+                        <div className="alert-body">{cn.message}</div>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
             {/* 2. Details Properties List */}
             <section aria-labelledby="sec-details">
               <div className="sec-head">
@@ -604,10 +654,34 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                   <div className="prop-val">
                     <input
                       id="p-vendor"
-                      className="edit"
+                      className={`edit ${isFieldFlagged('vendor_name') ? 'field-warn' : ''}`}
+                      aria-describedby={isFieldFlagged('vendor_name') ? 'warn-vendor_name' : undefined}
                       value={formData.vendor_name || ''}
                       onChange={(e) => handleInputChange('vendor_name', e.target.value)}
                     />
+                    {isFieldFlagged('vendor_name') && (
+                      <div id="warn-vendor_name" className="field-warn-card" role="status">
+                        <div className="field-warn-header">
+                          <span className="field-warn-tag">
+                            <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+                              <path d="M8 2.2l6 10.6H2z" strokeLinejoin="round" />
+                              <path d="M8 6.5v3" strokeLinecap="round" />
+                              <circle cx="8" cy="11.3" r=".85" fill="currentColor" />
+                            </svg>
+                            Low confidence
+                          </span>
+                          <button
+                            type="button"
+                            className="btn-confirm-field"
+                            onClick={() => setConfirmedFields((prev) => new Set(prev).add('vendor_name'))}
+                            title="Confirm value is correct"
+                          >
+                            ✓ Confirm
+                          </button>
+                        </div>
+                        <p className="field-warn-desc">{getFieldNote('vendor_name')}</p>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -616,11 +690,35 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                   <div className="prop-val" style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
                     <input
                       id="p-date"
-                      className="edit"
+                      className={`edit ${isFieldFlagged('invoice_date') ? 'field-warn' : ''}`}
+                      aria-describedby={isFieldFlagged('invoice_date') ? 'warn-invoice_date' : undefined}
                       value={formData.invoice_date || ''}
                       onChange={(e) => handleInputChange('invoice_date', e.target.value)}
                       placeholder="YYYY-MM-DD"
                     />
+                    {isFieldFlagged('invoice_date') && (
+                      <div id="warn-invoice_date" className="field-warn-card" role="status">
+                        <div className="field-warn-header">
+                          <span className="field-warn-tag">
+                            <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+                              <path d="M8 2.2l6 10.6H2z" strokeLinejoin="round" />
+                              <path d="M8 6.5v3" strokeLinecap="round" />
+                              <circle cx="8" cy="11.3" r=".85" fill="currentColor" />
+                            </svg>
+                            Low confidence
+                          </span>
+                          <button
+                            type="button"
+                            className="btn-confirm-field"
+                            onClick={() => setConfirmedFields((prev) => new Set(prev).add('invoice_date'))}
+                            title="Confirm value is correct"
+                          >
+                            ✓ Confirm
+                          </button>
+                        </div>
+                        <p className="field-warn-desc">{getFieldNote('invoice_date')}</p>
+                      </div>
+                    )}
                     {formData.invoice_date && (
                       <span style={{ fontSize: '11px', color: 'var(--text-3)' }}>
                         Formatted: <b>{formatDisplayDate(formData.invoice_date)}</b>
@@ -634,10 +732,34 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                   <div className="prop-val">
                     <input
                       id="p-num"
-                      className="edit"
+                      className={`edit ${isFieldFlagged('invoice_number') ? 'field-warn' : ''}`}
+                      aria-describedby={isFieldFlagged('invoice_number') ? 'warn-invoice_number' : undefined}
                       value={formData.invoice_number || ''}
                       onChange={(e) => handleInputChange('invoice_number', e.target.value)}
                     />
+                    {isFieldFlagged('invoice_number') && (
+                      <div id="warn-invoice_number" className="field-warn-card" role="status">
+                        <div className="field-warn-header">
+                          <span className="field-warn-tag">
+                            <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+                              <path d="M8 2.2l6 10.6H2z" strokeLinejoin="round" />
+                              <path d="M8 6.5v3" strokeLinecap="round" />
+                              <circle cx="8" cy="11.3" r=".85" fill="currentColor" />
+                            </svg>
+                            Low confidence
+                          </span>
+                          <button
+                            type="button"
+                            className="btn-confirm-field"
+                            onClick={() => setConfirmedFields((prev) => new Set(prev).add('invoice_number'))}
+                            title="Confirm value is correct"
+                          >
+                            ✓ Confirm
+                          </button>
+                        </div>
+                        <p className="field-warn-desc">{getFieldNote('invoice_number')}</p>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -647,7 +769,8 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                     {formData.vendor_gstin ? (
                       <input
                         id="p-vgstin"
-                        className="edit"
+                        className={`edit ${isFieldFlagged('vendor_gstin') ? 'field-warn' : ''}`}
+                        aria-describedby={isFieldFlagged('vendor_gstin') ? 'warn-vendor_gstin' : undefined}
                         value={formData.vendor_gstin}
                         onChange={(e) => handleInputChange('vendor_gstin', e.target.value.toUpperCase())}
                       />
@@ -660,6 +783,29 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                         + Add GSTIN
                       </button>
                     )}
+                    {isFieldFlagged('vendor_gstin') && (
+                      <div id="warn-vendor_gstin" className="field-warn-card" role="status">
+                        <div className="field-warn-header">
+                          <span className="field-warn-tag">
+                            <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+                              <path d="M8 2.2l6 10.6H2z" strokeLinejoin="round" />
+                              <path d="M8 6.5v3" strokeLinecap="round" />
+                              <circle cx="8" cy="11.3" r=".85" fill="currentColor" />
+                            </svg>
+                            Low confidence
+                          </span>
+                          <button
+                            type="button"
+                            className="btn-confirm-field"
+                            onClick={() => setConfirmedFields((prev) => new Set(prev).add('vendor_gstin'))}
+                            title="Confirm value is correct"
+                          >
+                            ✓ Confirm
+                          </button>
+                        </div>
+                        <p className="field-warn-desc">{getFieldNote('vendor_gstin')}</p>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -668,11 +814,35 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                   <div className="prop-val">
                     <input
                       id="p-cgstin"
-                      className="edit"
+                      className={`edit ${isFieldFlagged('customer_gstin') ? 'field-warn' : ''}`}
+                      aria-describedby={isFieldFlagged('customer_gstin') ? 'warn-customer_gstin' : undefined}
                       value={formData.customer_gstin || ''}
                       placeholder="Optional"
                       onChange={(e) => handleInputChange('customer_gstin', e.target.value.toUpperCase())}
                     />
+                    {isFieldFlagged('customer_gstin') && (
+                      <div id="warn-customer_gstin" className="field-warn-card" role="status">
+                        <div className="field-warn-header">
+                          <span className="field-warn-tag">
+                            <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+                              <path d="M8 2.2l6 10.6H2z" strokeLinejoin="round" />
+                              <path d="M8 6.5v3" strokeLinecap="round" />
+                              <circle cx="8" cy="11.3" r=".85" fill="currentColor" />
+                            </svg>
+                            Low confidence
+                          </span>
+                          <button
+                            type="button"
+                            className="btn-confirm-field"
+                            onClick={() => setConfirmedFields((prev) => new Set(prev).add('customer_gstin'))}
+                            title="Confirm value is correct"
+                          >
+                            ✓ Confirm
+                          </button>
+                        </div>
+                        <p className="field-warn-desc">{getFieldNote('customer_gstin')}</p>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -681,10 +851,34 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                   <div className="prop-val">
                     <input
                       id="p-curr"
-                      className="edit"
+                      className={`edit ${isFieldFlagged('currency') ? 'field-warn' : ''}`}
+                      aria-describedby={isFieldFlagged('currency') ? 'warn-currency' : undefined}
                       value={formData.currency || 'INR'}
                       onChange={(e) => handleInputChange('currency', e.target.value.toUpperCase())}
                     />
+                    {isFieldFlagged('currency') && (
+                      <div id="warn-currency" className="field-warn-card" role="status">
+                        <div className="field-warn-header">
+                          <span className="field-warn-tag">
+                            <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+                              <path d="M8 2.2l6 10.6H2z" strokeLinejoin="round" />
+                              <path d="M8 6.5v3" strokeLinecap="round" />
+                              <circle cx="8" cy="11.3" r=".85" fill="currentColor" />
+                            </svg>
+                            Low confidence
+                          </span>
+                          <button
+                            type="button"
+                            className="btn-confirm-field"
+                            onClick={() => setConfirmedFields((prev) => new Set(prev).add('currency'))}
+                            title="Confirm value is correct"
+                          >
+                            ✓ Confirm
+                          </button>
+                        </div>
+                        <p className="field-warn-desc">{getFieldNote('currency')}</p>
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>

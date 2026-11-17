@@ -52,6 +52,10 @@ export interface InvoiceSummaryItem {
   rejected?: boolean;
   rejection_reason?: string | null;
   issues_count: number;
+  low_confidence_count?: number;
+  medium_confidence_count?: number;
+  vendor_gstin?: string | null;
+  customer_gstin?: string | null;
   source_type: string;
   is_duplicate?: boolean;
 }
@@ -64,6 +68,19 @@ export interface KPIs {
   stp_rate: number;
   total_spend_inr: number;
   total_spend_usd: number;
+}
+
+export interface FieldConfidence {
+  field: string;
+  confidence: string;
+  reason?: string | null;
+}
+
+export interface ConfidenceNote {
+  field: string;
+  title: string;
+  message: string;
+  action: string;
 }
 
 export interface InvoiceDetailResponse {
@@ -82,7 +99,8 @@ export interface InvoiceDetailResponse {
   model_used?: string | null;
   validation_issues: any[];
   humanized_issues: HumanizedIssue[];
-  confidence_notes: any[];
+  confidence_notes: ConfidenceNote[];
+  field_confidences?: FieldConfidence[];
 }
 
 export type AuditEventType =
