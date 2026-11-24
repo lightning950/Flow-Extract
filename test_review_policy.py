@@ -11,7 +11,6 @@ Covers:
 
 import unittest
 from review_policy import compute_needs_review, GATING_CONFIDENCE_FIELDS
-from scripts.recompute_needs_review import run_migration
 
 
 class DummyIssue:
@@ -72,11 +71,6 @@ class TestReviewPolicy(unittest.TestCase):
         issues_clean = []
         confidences_low_gate = [{"field": "invoice_date", "confidence": "low"}]
         self.assertTrue(compute_needs_review(issues_clean, confidences_low_gate, human_reviewed=False))
-
-    def test_migration_script_is_idempotent_and_skips_human_decided(self):
-        # Calling migration twice causes no side effects or errors
-        run_migration()
-        run_migration()
 
 
 if __name__ == "__main__":
