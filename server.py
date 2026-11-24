@@ -756,19 +756,108 @@ def download_export():
     )
 
 
-@app.get("/api/export/excel")
-def download_export_excel():
-    """Generates and streams the structured Microsoft Excel (.xlsx) accounting workbook."""
+class ExportExcelRequest(BaseModel):
+    ids: Optional[list[str]] = None
+    search: Optional[str] = None
+    filters: Optional[dict[str, Any]] = None
+
+
+@app.post("/api/export/excel")
+def export_excel(req: Optional[ExportExcelRequest] = None):
+    """
+    Generates and streams the structured Microsoft Excel (.xlsx) accounting workbook.
+    Accepts an optional list of invoice IDs to export in client-specified order.
+    Validates IDs, removes duplicates, and logs an append-only audit event per exported document.
+    """
     results = load_results()
     if not results:
         raise HTTPException(status_code=400, detail="No extracted records to export")
 
-    excel_bytes = generate_export_excel(results)
+    result_map = {json_path.stem: (src_path, json_path, res) for src_path, json_path, res in results}
+
+    is_filtered = False
+    active_search = None
+    active_filters_desc = None
+
+    if req is not None and req.ids is not None:
+        if len(req.ids) > 5000:
+            raise HTTPException(status_code=400, detail="Export batch exceeds maximum limit of 5,000 invoices")
+
+        # Drop duplicates while keeping client order
+        seen = set()
+        deduped_ids = []
+        for doc_id in req.ids:
+            if doc_id not in seen:
+                seen.add(doc_id)
+                deduped_ids.append(doc_id)
+
+        if not deduped_ids:
+            raise HTTPException(status_code=400, detail="No documents to export")
+
+        # Reject unknown ids
+        unknown_ids = [doc_id for doc_id in deduped_ids if doc_id not in result_map]
+        if unknown_ids:
+            raise HTTPException(status_code=400, detail=f"Unknown invoice ID(s): {', '.join(unknown_ids[:5])}")
+
+        ordered_results = [result_map[doc_id] for doc_id in deduped_ids]
+        is_filtered = len(ordered_results) < len(results)
+        active_search = req.search
+        if req.filters:
+            filter_parts = []
+            for k, v in req.filters.items():
+                if v:
+                    filter_parts.append(f"{k}: {v}")
+            active_filters_desc = "; ".join(filter_parts) if filter_parts else None
+    else:
+        ordered_results = results
+
+    if is_filtered:
+        filename = f"invoices_export_filtered_{len(ordered_results)}_docs.xlsx"
+    else:
+        filename = "invoices_export.xlsx"
+
+    export_info = {
+        "export_time_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "export_time_local": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "document_count": len(ordered_results),
+        "is_filtered": "Yes" if is_filtered else "No",
+        "search": active_search if active_search else "None",
+        "filters": active_filters_desc if active_filters_desc else "None",
+    }
+
+    excel_bytes = generate_export_excel(ordered_results, export_info=export_info)
+
+    # Append audit event per exported invoice
+    for _, json_path, _ in ordered_results:
+        inv_id = json_path.stem
+        try:
+            append_event(
+                invoice_id=inv_id,
+                event_type="exported",
+                actor="user",
+                payload={
+                    "filename": filename,
+                    "is_filtered": is_filtered,
+                    "exported_count": len(ordered_results),
+                },
+            )
+        except Exception:
+            pass
+
     return Response(
         content=excel_bytes,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": 'attachment; filename="invoices_export.xlsx"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Access-Control-Expose-Headers": "Content-Disposition",
+        },
     )
+
+
+@app.get("/api/export/excel")
+def download_export_excel():
+    """Backward-compatible GET handler (exports all invoices)."""
+    return export_excel(None)
 
 
 # Mount pre-built React frontend if present

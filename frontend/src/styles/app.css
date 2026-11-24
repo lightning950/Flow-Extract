@@ -1677,6 +1677,170 @@ kbd {
   margin-top: var(--sp-2);
 }
 
+/* ---------- TopNav Split Export Button & Menu ---------- */
+.split-btn-group {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-xs);
+  height: 30px;
+}
+
+.split-btn-group:focus-within {
+  box-shadow: var(--ring);
+}
+
+.split-btn-main {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: 100%;
+  padding: 0 8px 0 10px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  cursor: pointer;
+  border-top-left-radius: var(--r-sm);
+  border-bottom-left-radius: var(--r-sm);
+  transition: background-color .12s;
+}
+
+.split-btn-main:hover:not(:disabled) {
+  background: var(--subtle);
+}
+
+.split-btn-main:disabled {
+  opacity: .5;
+  cursor: not-allowed;
+}
+
+.split-btn-divider {
+  width: 1px;
+  background: var(--border);
+  align-self: stretch;
+}
+
+.split-btn-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  border-top-right-radius: var(--r-sm);
+  border-bottom-right-radius: var(--r-sm);
+  transition: background-color .12s, color .12s;
+}
+
+.split-btn-toggle:hover:not(:disabled) {
+  background: var(--subtle);
+  color: var(--text);
+}
+
+.split-btn-toggle:disabled {
+  opacity: .5;
+  cursor: not-allowed;
+}
+
+.export-count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--r-full);
+  background: var(--muted);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.export-btn-disabled {
+  opacity: 0.45;
+  cursor: not-allowed !important;
+}
+
+.export-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  min-width: 240px;
+  padding: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-lg);
+  z-index: 120;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.export-menu-item {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color .12s;
+}
+
+.export-menu-item:hover,
+.export-menu-item:focus-visible,
+.export-menu-item.focused {
+  background: var(--subtle);
+  outline: none;
+}
+
+.export-menu-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  flex-shrink: 0;
+  color: var(--text);
+}
+
+.export-menu-content {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.export-menu-title {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.2;
+}
+
+.export-menu-subtitle {
+  font-size: 11px;
+  color: var(--text-3);
+  line-height: 1.2;
+}
+
 /* ---------- Responsive ---------- */
 @media (max-width: 1180px) {
   .view-switch { display: flex; }

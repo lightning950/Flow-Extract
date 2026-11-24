@@ -282,11 +282,13 @@ export function App() {
       <TopNav
         kpis={kpis}
         totalInvoices={invoices.length}
+        visibleIds={visibleIds}
         theme={theme}
         onToggleTheme={toggleTheme}
         onUploadFile={handleUploadFile}
         isUploading={isUploading}
         uploadFileName={uploadFileName}
+        showToast={showToast}
       />
 
       {/* Main 2-Column Application Workspace */}

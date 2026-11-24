@@ -200,11 +200,15 @@ def generate_export_zip(results: list[tuple[Path | None, Path, ExtractionResult]
     return zip_buffer.getvalue()
 
 
-def generate_export_excel(results: list[tuple[Path | None, Path, ExtractionResult]]) -> bytes:
+def generate_export_excel(
+    results: list[tuple[Path | None, Path, ExtractionResult]],
+    export_info: dict[str, Any] | None = None,
+) -> bytes:
     """
     Generate an in-memory Microsoft Excel (.xlsx) workbook containing:
     1. Invoices_Summary - Top-level financial & statutory compliance records
     2. Itemized_Lines - Granular line items breakdown
+    3. Export_Info - Metadata regarding active filters, counts, and timestamp
     Styled with professional header formatting and auto-fitted columns.
     """
     import openpyxl
@@ -259,6 +263,20 @@ def generate_export_excel(results: list[tuple[Path | None, Path, ExtractionResul
         df_inv.to_excel(writer, sheet_name="Invoices_Summary", index=False)
         df_items.to_excel(writer, sheet_name="Itemized_Lines", index=False)
 
+        sheets_to_format = ["Invoices_Summary", "Itemized_Lines"]
+        if export_info:
+            info_rows = [
+                {"Property": "Export Time (UTC)", "Value": export_info.get("export_time_utc", "")},
+                {"Property": "Export Time (Local)", "Value": export_info.get("export_time_local", "")},
+                {"Property": "Document Count", "Value": export_info.get("document_count", len(results))},
+                {"Property": "Filtered", "Value": export_info.get("is_filtered", "No")},
+                {"Property": "Active Search", "Value": export_info.get("search", "None")},
+                {"Property": "Active Filters", "Value": export_info.get("filters", "None")},
+            ]
+            df_info = pd.DataFrame(info_rows)
+            df_info.to_excel(writer, sheet_name="Export_Info", index=False)
+            sheets_to_format.append("Export_Info")
+
         wb = writer.book
         header_fill = PatternFill(start_color="18181B", end_color="18181B", fill_type="solid")
         header_font = Font(name="Segoe UI", size=10, bold=True, color="FFFFFF")
@@ -268,7 +286,7 @@ def generate_export_excel(results: list[tuple[Path | None, Path, ExtractionResul
             right=Side(style="thin", color="E4E4E7"),
         )
 
-        for sheet_name in ["Invoices_Summary", "Itemized_Lines"]:
+        for sheet_name in sheets_to_format:
             ws = wb[sheet_name]
             for col in range(1, ws.max_column + 1):
                 cell = ws.cell(row=1, column=col)
@@ -285,7 +303,9 @@ def generate_export_excel(results: list[tuple[Path | None, Path, ExtractionResul
             for col in ws.columns:
                 max_len = max(len(str(cell.value or '')) for cell in col)
                 col_letter = get_column_letter(col[0].column)
-                ws.column_dimensions[col_letter].width = max(12, min(max_len + 4, 45))
+                ws.column_dimensions[col_letter].width = max(14, min(max_len + 4, 50))
+
+    return output_buffer.getvalue()
 
     return output_buffer.getvalue()
 

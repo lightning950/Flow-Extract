@@ -84,6 +84,39 @@ export const getExportExcelUrl = (): string => {
   return '/api/export/excel';
 };
 
+export interface ExportExcelPayload {
+  ids?: string[];
+  search?: string;
+  filters?: Record<string, any>;
+}
+
+export const exportExcel = async (payload?: ExportExcelPayload): Promise<void> => {
+  const response = await api.post('/export/excel', payload || {}, {
+    responseType: 'blob',
+  });
+
+  let filename = 'invoices_export.xlsx';
+  const disposition = response.headers['content-disposition'];
+  if (disposition && typeof disposition === 'string' && disposition.includes('filename=')) {
+    const match = disposition.match(/filename="?([^"]+)"?/);
+    if (match && match[1]) {
+      filename = match[1];
+    }
+  }
+
+  const blob = new Blob([response.data], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  const url = window.URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.URL.revokeObjectURL(url);
+};
+
 export const uploadInvoiceFile = async (file: File): Promise<InvoiceDetailResponse> => {
   const formData = new FormData();
   formData.append('file', file);
