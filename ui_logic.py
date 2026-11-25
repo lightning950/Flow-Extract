@@ -407,6 +407,7 @@ def generate_export_excel(
 
         ws_sum = wb["Invoices_Summary"]
         summary_max_row = max(ws_sum.max_row, 1)
+        summary_formula_row = max(summary_max_row, 2)
 
         # Mapping column names to letters for Invoices_Summary
         sum_col_letters = {col_name: get_column_letter(idx + 1) for idx, col_name in enumerate(df_inv.columns)}
@@ -476,31 +477,31 @@ def generate_export_excel(
 
         for r_idx, (cat, curr) in enumerate(category_pairs, start=2):
             count_f = (
-                f'=COUNTIFS(Invoices_Summary!${gl_col}$2:${gl_col}${summary_max_row}, A{r_idx}, '
-                f'Invoices_Summary!${curr_col}$2:${curr_col}${summary_max_row}, B{r_idx}, '
-                f'Invoices_Summary!${status_col}$2:${status_col}${summary_max_row}, "<>Rejected", '
-                f'Invoices_Summary!${dup_col}$2:${dup_col}${summary_max_row}, "=")'
+                f"=COUNTIFS('Invoices_Summary'!${gl_col}$2:${gl_col}${summary_formula_row}, A{r_idx}, "
+                f"'Invoices_Summary'!${curr_col}$2:${curr_col}${summary_formula_row}, B{r_idx}, "
+                f"'Invoices_Summary'!${status_col}$2:${status_col}${summary_formula_row}, \"<>Rejected\", "
+                f"'Invoices_Summary'!${dup_col}$2:${dup_col}${summary_formula_row}, \"=\")"
             )
             sub_f = (
-                f'=SUMIFS(Invoices_Summary!${sub_col}$2:${sub_col}${summary_max_row}, '
-                f'Invoices_Summary!${gl_col}$2:${gl_col}${summary_max_row}, A{r_idx}, '
-                f'Invoices_Summary!${curr_col}$2:${curr_col}${summary_max_row}, B{r_idx}, '
-                f'Invoices_Summary!${status_col}$2:${status_col}${summary_max_row}, "<>Rejected", '
-                f'Invoices_Summary!${dup_col}$2:${dup_col}${summary_max_row}, "=")'
+                f"=SUMIFS('Invoices_Summary'!${sub_col}$2:${sub_col}${summary_formula_row}, "
+                f"'Invoices_Summary'!${gl_col}$2:${gl_col}${summary_formula_row}, A{r_idx}, "
+                f"'Invoices_Summary'!${curr_col}$2:${curr_col}${summary_formula_row}, B{r_idx}, "
+                f"'Invoices_Summary'!${status_col}$2:${status_col}${summary_formula_row}, \"<>Rejected\", "
+                f"'Invoices_Summary'!${dup_col}$2:${dup_col}${summary_formula_row}, \"=\")"
             )
             tax_f = (
-                f'=SUMIFS(Invoices_Summary!${tax_col}$2:${tax_col}${summary_max_row}, '
-                f'Invoices_Summary!${gl_col}$2:${gl_col}${summary_max_row}, A{r_idx}, '
-                f'Invoices_Summary!${curr_col}$2:${curr_col}${summary_max_row}, B{r_idx}, '
-                f'Invoices_Summary!${status_col}$2:${status_col}${summary_max_row}, "<>Rejected", '
-                f'Invoices_Summary!${dup_col}$2:${dup_col}${summary_max_row}, "=")'
+                f"=SUMIFS('Invoices_Summary'!${tax_col}$2:${tax_col}${summary_formula_row}, "
+                f"'Invoices_Summary'!${gl_col}$2:${gl_col}${summary_formula_row}, A{r_idx}, "
+                f"'Invoices_Summary'!${curr_col}$2:${curr_col}${summary_formula_row}, B{r_idx}, "
+                f"'Invoices_Summary'!${status_col}$2:${status_col}${summary_formula_row}, \"<>Rejected\", "
+                f"'Invoices_Summary'!${dup_col}$2:${dup_col}${summary_formula_row}, \"=\")"
             )
             tot_f = (
-                f'=SUMIFS(Invoices_Summary!${tot_col}$2:${tot_col}${summary_max_row}, '
-                f'Invoices_Summary!${gl_col}$2:${gl_col}${summary_max_row}, A{r_idx}, '
-                f'Invoices_Summary!${curr_col}$2:${curr_col}${summary_max_row}, B{r_idx}, '
-                f'Invoices_Summary!${status_col}$2:${status_col}${summary_max_row}, "<>Rejected", '
-                f'Invoices_Summary!${dup_col}$2:${dup_col}${summary_max_row}, "=")'
+                f"=SUMIFS('Invoices_Summary'!${tot_col}$2:${tot_col}${summary_formula_row}, "
+                f"'Invoices_Summary'!${gl_col}$2:${gl_col}${summary_formula_row}, A{r_idx}, "
+                f"'Invoices_Summary'!${curr_col}$2:${curr_col}${summary_formula_row}, B{r_idx}, "
+                f"'Invoices_Summary'!${status_col}$2:${status_col}${summary_formula_row}, \"<>Rejected\", "
+                f"'Invoices_Summary'!${dup_col}$2:${dup_col}${summary_formula_row}, \"=\")"
             )
             ws_spend.append([cat, curr, count_f, sub_f, tax_f, tot_f])
 
@@ -535,10 +536,29 @@ def generate_export_excel(
             currencies = ["INR"]
 
         for r_idx, curr in enumerate(currencies, start=2):
-            count_f = f'=COUNTIFS(Invoices_Summary!${curr_col}$2:${curr_col}${summary_max_row}, A{r_idx}, Invoices_Summary!${status_col}$2:${status_col}${summary_max_row}, "<>Rejected", Invoices_Summary!${dup_col}$2:${dup_col}${summary_max_row}, "=")'
-            sub_f = f'=SUMIFS(Invoices_Summary!${sub_col}$2:${sub_col}${summary_max_row}, Invoices_Summary!${curr_col}$2:${curr_col}${summary_max_row}, A{r_idx}, Invoices_Summary!${status_col}$2:${status_col}${summary_max_row}, "<>Rejected", Invoices_Summary!${dup_col}$2:${dup_col}${summary_max_row}, "=")'
-            tax_f = f'=SUMIFS(Invoices_Summary!${tax_col}$2:${tax_col}${summary_max_row}, Invoices_Summary!${curr_col}$2:${curr_col}${summary_max_row}, A{r_idx}, Invoices_Summary!${status_col}$2:${status_col}${summary_max_row}, "<>Rejected", Invoices_Summary!${dup_col}$2:${dup_col}${summary_max_row}, "=")'
-            sum_f = f'=SUMIFS(Invoices_Summary!${tot_col}$2:${tot_col}${summary_max_row}, Invoices_Summary!${curr_col}$2:${curr_col}${summary_max_row}, A{r_idx}, Invoices_Summary!${status_col}$2:${status_col}${summary_max_row}, "<>Rejected", Invoices_Summary!${dup_col}$2:${dup_col}${summary_max_row}, "=")'
+            count_f = (
+                f"=COUNTIFS('Invoices_Summary'!${curr_col}$2:${curr_col}${summary_formula_row}, A{r_idx}, "
+                f"'Invoices_Summary'!${status_col}$2:${status_col}${summary_formula_row}, \"<>Rejected\", "
+                f"'Invoices_Summary'!${dup_col}$2:${dup_col}${summary_formula_row}, \"=\")"
+            )
+            sub_f = (
+                f"=SUMIFS('Invoices_Summary'!${sub_col}$2:${sub_col}${summary_formula_row}, "
+                f"'Invoices_Summary'!${curr_col}$2:${curr_col}${summary_formula_row}, A{r_idx}, "
+                f"'Invoices_Summary'!${status_col}$2:${status_col}${summary_formula_row}, \"<>Rejected\", "
+                f"'Invoices_Summary'!${dup_col}$2:${dup_col}${summary_formula_row}, \"=\")"
+            )
+            tax_f = (
+                f"=SUMIFS('Invoices_Summary'!${tax_col}$2:${tax_col}${summary_formula_row}, "
+                f"'Invoices_Summary'!${curr_col}$2:${curr_col}${summary_formula_row}, A{r_idx}, "
+                f"'Invoices_Summary'!${status_col}$2:${status_col}${summary_formula_row}, \"<>Rejected\", "
+                f"'Invoices_Summary'!${dup_col}$2:${dup_col}${summary_formula_row}, \"=\")"
+            )
+            sum_f = (
+                f"=SUMIFS('Invoices_Summary'!${tot_col}$2:${tot_col}${summary_formula_row}, "
+                f"'Invoices_Summary'!${curr_col}$2:${curr_col}${summary_formula_row}, A{r_idx}, "
+                f"'Invoices_Summary'!${status_col}$2:${status_col}${summary_formula_row}, \"<>Rejected\", "
+                f"'Invoices_Summary'!${dup_col}$2:${dup_col}${summary_formula_row}, \"=\")"
+            )
             ws_totals.append([curr, count_f, sub_f, tax_f, sum_f])
 
         ws_totals.freeze_panes = "A2"
@@ -585,6 +605,7 @@ def generate_export_excel(
         human_corr_count = sum(1 for r in inv_rows if r.get("Status") == "Human Corrected")
         needs_rev_count = sum(1 for r in inv_rows if r.get("Status") == "Needs Review")
         rejected_count = sum(1 for r in inv_rows if r.get("Status") == "Rejected")
+        stp_pct = f"{(auto_appr_count / len(results) * 100):.1f}%" if results else "0.0%"
 
         info_rows = [
             {"Property": "Export Time (UTC)", "Value": (export_info or {}).get("export_time_utc", "")},
@@ -597,6 +618,10 @@ def generate_export_excel(
             {"Property": "Human-Corrected Count", "Value": human_corr_count},
             {"Property": "Needs Review Count", "Value": needs_rev_count},
             {"Property": "Rejected Count", "Value": rejected_count},
+            {"Property": "Straight-Through Processing (STP) Rate", "Value": stp_pct},
+            {"Property": "Itemized Lines Count", "Value": len(item_rows)},
+            {"Property": "Currencies Present", "Value": ", ".join(currencies)},
+            {"Property": "GL Categories Active", "Value": len(category_pairs)},
             {"Property": "Duplicates Flagged", "Value": duplicate_count},
             {"Property": "Difference != 0 Rows", "Value": diff_count},
             {"Property": "Reconciliation Anomaly Count (Diff != 0)", "Value": diff_count},
