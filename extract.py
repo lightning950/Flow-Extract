@@ -76,28 +76,63 @@ REQUEST_TIMEOUT_MS = 60000
 TRANSIENT_CODES = {429, 500, 502, 503, 504}
 
 OUTPUT_DIR = Path(__file__).parent / "output"
+GL_CATEGORIES = [
+    "IT Hardware",
+    "Software & SaaS",
+    "Telecom & Internet",
+    "Travel & Lodging",
+    "Food & Dining",
+    "Insurance & Finance",
+    "Utilities",
+    "Other",
+]
+
+
+def infer_gl_category(vendor: Optional[str], text: Optional[str] = None) -> str:
+    """Infer controlled GL expense category from vendor name and line item context."""
+    comb = f"{vendor or ''} {text or ''}".lower()
+    if any(k in comb for k in ["airtel", "jio", "vodafone", "telecom", "fibernet", "broadband", "act ivo"]):
+        return "Telecom & Internet"
+    if any(k in comb for k in ["zomato", "swiggy", "starbucks", "mcdonald", "burger", "pizza", "restaurant", "cafe", "food", "dining", "subway", "barbeque"]):
+        return "Food & Dining"
+    if any(k in comb for k in ["uber", "ola", "makemytrip", "indigo", "air india", "vistara", "irctc", "hotel", "travel", "flight", "marriott", "taj"]):
+        return "Travel & Lodging"
+    if any(k in comb for k in ["aws", "amazon web services", "google cloud", "azure", "github", "openai", "anthropic", "slack", "atlassian", "jira", "notion", "figma", "zoom", "adobe", "saas", "software", "jetbrains"]):
+        return "Software & SaaS"
+    if any(k in comb for k in ["laptop", "desktop", "monitor", "keyboard", "mouse", "apple", "dell", "lenovo", "hp ", "hardware", "electronics", "croma"]):
+        return "IT Hardware"
+    if any(k in comb for k in ["hdfc", "icici", "sbi", "insurance", "policy", "premium", "bank", "finance", "loan", "acko"]):
+        return "Insurance & Finance"
+    if any(k in comb for k in ["electric", "power", "bescom", "water", "gas", "utility", "tneb", "discom"]):
+        return "Utilities"
+    return "Other"
+
+
 class LineItem(BaseModel):
     description: str
     quantity: Optional[float] = None
     unit_price: Optional[float] = None
     total: Optional[float] = None
-    grouped_with: Optional[str]=None #used when food items are grouped and billed(combo meal)
+    grouped_with: Optional[str] = None  # used when food items are grouped and billed(combo meal)
+    pre_tax_amount: Optional[float] = None
+    tax_amount: Optional[float] = None
+    gl_category: Optional[str] = None
 
 class AdditionalCharge(BaseModel):
     label: str
-    amount:float 
+    amount: float
     @model_validator(mode="before")
     @classmethod
     def normalize_label_key(cls, data):
         if isinstance(data, dict) and "label" not in data and "description" in data:
-            data={**data, "label": data.pop("description")}
+            data = {**data, "label": data.pop("description")}
         return data
 
 class Payment(BaseModel):
-    method: Optional[str]= None #cash card upi etc
-    status: Optional[str]= None #paid or not
-    amount_paid: Optional[float]=None 
-    change_given: Optional[float]= None
+    method: Optional[str] = None  # cash card upi etc
+    status: Optional[str] = None  # paid or not
+    amount_paid: Optional[float] = None
+    change_given: Optional[float] = None
 
 class Invoice(BaseModel):
     vendor_name: Optional[str] = None
@@ -106,21 +141,25 @@ class Invoice(BaseModel):
     invoice_number: Optional[str] = None
     currency: Optional[str] = None
     pricing_structure: Optional[str] = None
-    document_type: Optional[str]= None
+    document_type: Optional[str] = None
     line_items: list[LineItem] = []
     subtotal: Optional[float] = None
+    discount: Optional[float] = 0.0
     tax: Optional[float] = None
-    additional_charges: list[AdditionalCharge]=[]
+    additional_charges: list[AdditionalCharge] = []
+    rounding_or_fees: Optional[float] = 0.0
     total: Optional[float] = None
     payment: Optional[Payment] = None
     vendor_gstin: Optional[str] = None
     customer_gstin: Optional[str] = None
+    buyer_gstin: Optional[str] = None
+    place_of_supply: Optional[str] = None
+    gl_category: Optional[str] = "Other"
     cgst: Optional[float] = None
     sgst: Optional[float] = None
     igst: Optional[float] = None
 
     @model_validator(mode="before")
-    @classmethod
     def normalize_invoice_date(cls, data: Any) -> Any:
         if isinstance(data, dict):
             raw = data.get("invoice_date")
@@ -132,6 +171,31 @@ class Invoice(BaseModel):
             # Parse string date into date object
             if isinstance(raw, str):
                 data["invoice_date"] = parse_invoice_date(raw)
+
+            # Synchronize buyer_gstin and customer_gstin
+            c_gst = data.get("customer_gstin")
+            b_gst = data.get("buyer_gstin")
+            if not b_gst and c_gst:
+                data["buyer_gstin"] = c_gst
+            elif not c_gst and b_gst:
+                data["customer_gstin"] = b_gst
+
+            # Infer or validate GL Category
+            gl = data.get("gl_category")
+            if not gl or gl not in GL_CATEGORIES:
+                data["gl_category"] = infer_gl_category(data.get("vendor_name"), str(data.get("line_items") or ""))
+
+            # Auto-infer discount and rounding_or_fees from additional_charges if not explicitly set
+            charges = data.get("additional_charges") or []
+            if isinstance(charges, list):
+                if data.get("discount") is None or data.get("discount") == 0.0:
+                    discounts = [abs(c.get("amount", 0.0)) for c in charges if isinstance(c, dict) and c.get("amount", 0.0) < 0]
+                    if discounts:
+                        data["discount"] = sum(discounts)
+                if data.get("rounding_or_fees") is None or data.get("rounding_or_fees") == 0.0:
+                    fees = [c.get("amount", 0.0) for c in charges if isinstance(c, dict) and c.get("amount", 0.0) > 0 and any(k in c.get("label", "").lower() for k in ["round", "fee", "delivery", "convenience"])]
+                    if fees:
+                        data["rounding_or_fees"] = sum(fees)
         return data
 
 class FieldConfidence(BaseModel):
@@ -140,12 +204,13 @@ class FieldConfidence(BaseModel):
     reason: Optional[str] = None
 
 class ExtractionResult(BaseModel):
+    document_id: Optional[str] = None
     invoice: Invoice
     field_confidences: list[FieldConfidence] = []
     needs_review: bool = False
-    validation_issues: list[ValidationIssue]=[]
+    validation_issues: list[ValidationIssue] = []
     model_used: Optional[str] = None
-    human_reviewed: bool=False  
+    human_reviewed: bool = False
     rejected: bool = False
     rejection_reason: Optional[str] = None
     rejected_at: Optional[str] = None
@@ -161,6 +226,9 @@ no preamble. The JSON must match this exact shape:
     "vendor_name": string or null,
     "vendor_gstin": string or null,
     "customer_gstin": string or null,
+    "buyer_gstin": string or null,
+    "place_of_supply": string or null,
+    "gl_category": "IT Hardware" | "Software & SaaS" | "Telecom & Internet" | "Travel & Lodging" | "Food & Dining" | "Insurance & Finance" | "Utilities" | "Other",
     "invoice_date": string or null,
     "invoice_number": string or null,
     "currency": string or null,

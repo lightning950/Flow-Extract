@@ -29,7 +29,7 @@ from audit_log import append_event, get_events
 from review_policy import GATING_CONFIDENCE_FIELDS, compute_needs_review
 from extract import ExtractionResult, Invoice, extract_invoice
 from ingest import ingest_file, parse_eml_text
-from validate import validate_invoice, validate_invoice_detailed
+from validate import validate_invoice, validate_invoice_detailed, compute_gst_check
 from ui_logic import (
     OUTPUT_DIR,
     SAMPLES_DIR,
@@ -125,8 +125,14 @@ def list_invoices(
             if str(getattr(fc, "confidence", None) or (fc.get("confidence") if isinstance(fc, dict) else "")).lower() == "medium"
         )
 
+        b_gstin = getattr(inv, "buyer_gstin", None) or getattr(inv, "customer_gstin", None)
+        pos = getattr(inv, "place_of_supply", None)
+        gl_cat = getattr(inv, "gl_category", None) or "Other"
+        gst_check_status = compute_gst_check(inv)
+
         items.append({
             "id": json_path.stem,
+            "document_id": getattr(res, "document_id", None) or f"DOC-{json_path.stem}",
             "vendor_name": inv.vendor_name or "Unknown Vendor",
             "invoice_number": inv.invoice_number or "—",
             "invoice_date": inv_date_str,
@@ -134,6 +140,12 @@ def list_invoices(
             "imported_at": getattr(res, "imported_at", None),
             "currency": (inv.currency or "INR").upper(),
             "total": inv.total or 0.0,
+            "discount": getattr(inv, "discount", 0.0) or 0.0,
+            "rounding_or_fees": getattr(inv, "rounding_or_fees", 0.0) or 0.0,
+            "gl_category": gl_cat,
+            "buyer_gstin": b_gstin,
+            "place_of_supply": pos,
+            "gst_check": gst_check_status,
             "status": status,
             "needs_review": res.needs_review,
             "human_reviewed": res.human_reviewed,
@@ -255,6 +267,7 @@ def get_invoice_detail(invoice_id: str):
 
     return {
         "id": invoice_id,
+        "document_id": getattr(res, "document_id", None) or f"DOC-{invoice_id}",
         "source_file": src_path.name if src_path else None,
         "source_type": source_type,
         "pages_count": pages_count,
@@ -333,6 +346,9 @@ async def upload_invoice(file: UploadFile = File(...)):
 
         # 3. Apply deterministic statutory validation
         try:
+            existing_count = len(list(OUTPUT_DIR.glob("*.json"))) if OUTPUT_DIR.exists() else 0
+            if not getattr(extraction_result, "document_id", None):
+                extraction_result.document_id = f"DOC-{existing_count + 1:04d}"
             existing_index = _get_existing_invoices_index(exclude_id=target_sample_path.stem)
             issues, rule_results = validate_invoice_detailed(
                 extraction_result.invoice,
@@ -416,7 +432,15 @@ def reject_invoice(invoice_id: str, body: RejectRequest = RejectRequest()):
     current_data = json.loads(json_path.read_text(encoding="utf-8"))
     res = ExtractionResult(**current_data)
     res.rejected = True
-    res.rejection_reason = (body.reason or "").strip() or None
+    
+    # Enforce non-empty rejection reason
+    rej_reason = (body.reason or "").strip()
+    if not rej_reason:
+        if any(getattr(i, "check", None) == "duplicate_invoice" for i in res.validation_issues):
+            rej_reason = "Duplicate invoice"
+        else:
+            rej_reason = "Rejected during review"
+    res.rejection_reason = rej_reason
     res.rejected_at = datetime.now(timezone.utc).isoformat()
     res.needs_review = False
     res.human_reviewed = False
@@ -800,6 +824,7 @@ def export_excel(req: Optional[ExportExcelRequest] = None):
             raise HTTPException(status_code=400, detail=f"Unknown invoice ID(s): {', '.join(unknown_ids[:5])}")
 
         ordered_results = [result_map[doc_id] for doc_id in deduped_ids]
+        is_client_order = True
         is_filtered = len(ordered_results) < len(results)
         active_search = req.search
         if req.filters:
@@ -810,6 +835,7 @@ def export_excel(req: Optional[ExportExcelRequest] = None):
             active_filters_desc = "; ".join(filter_parts) if filter_parts else None
     else:
         ordered_results = results
+        is_client_order = False
 
     if is_filtered:
         filename = f"invoices_export_filtered_{len(ordered_results)}_docs.xlsx"
@@ -825,7 +851,11 @@ def export_excel(req: Optional[ExportExcelRequest] = None):
         "filters": active_filters_desc if active_filters_desc else "None",
     }
 
-    excel_bytes = generate_export_excel(ordered_results, export_info=export_info)
+    excel_bytes = generate_export_excel(
+        ordered_results,
+        export_info=export_info,
+        is_client_order=is_client_order,
+    )
 
     # Append audit event per exported invoice
     for _, json_path, _ in ordered_results:

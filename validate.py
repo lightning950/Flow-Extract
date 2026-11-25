@@ -37,6 +37,115 @@ GSTIN_OIDAR_REGEX = re.compile(r"^99\d{2}[A-Z]{3}[A-Z0-9]{7,8}$")
 GST_CODE_POINTS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 DOMESTIC_STATE_CODES = {f"{i:02d}" for i in range(1, 39)}
 
+STATE_NAME_TO_CODE = {
+    "jammu and kashmir": "01", "jammu & kashmir": "01",
+    "himachal pradesh": "02",
+    "punjab": "03",
+    "chandigarh": "04",
+    "uttarakhand": "05", "uttaranchal": "05",
+    "haryana": "06",
+    "delhi": "07",
+    "rajasthan": "08",
+    "uttar pradesh": "09", "up": "09",
+    "bihar": "10",
+    "sikkim": "11",
+    "arunachal pradesh": "12",
+    "nagaland": "13",
+    "manipur": "14",
+    "mizoram": "15",
+    "tripura": "16",
+    "meghalaya": "17",
+    "assam": "18",
+    "west bengal": "19", "wb": "19",
+    "jharkhand": "20",
+    "odisha": "21", "orissa": "21",
+    "chhattisgarh": "22",
+    "madhya pradesh": "23", "mp": "23",
+    "gujarat": "24",
+    "daman and diu": "25", "daman & diu": "25",
+    "dadra and nagar haveli": "26", "dadra & nagar haveli": "26",
+    "maharashtra": "27", "mh": "27",
+    "andhra pradesh": "37", "ap": "37",
+    "karnataka": "29", "ka": "29",
+    "goa": "30",
+    "lakshadweep": "31",
+    "kerala": "32", "kl": "32",
+    "tamil nadu": "33", "tn": "33",
+    "puducherry": "34", "pondicherry": "34",
+    "andaman and nicobar islands": "35", "andaman & nicobar": "35",
+    "telangana": "36", "ts": "36", "tg": "36",
+    "ladakh": "38",
+    "other territory": "97",
+    "centre": "99",
+}
+
+
+def normalize_pos_state_code(pos_str: Optional[str]) -> Optional[str]:
+    """Extracts or normalizes a 2-digit GST state code from place of supply string or GSTIN."""
+    if not pos_str or not str(pos_str).strip():
+        return None
+    s = str(pos_str).strip()
+    m = re.match(r"^(\d{2})", s)
+    if m:
+        code = m.group(1)
+        if code in DOMESTIC_STATE_CODES or code in {"97", "99"}:
+            return code
+    clean_name = re.sub(r"[^a-zA-Z\s&]", "", s).strip().lower()
+    return STATE_NAME_TO_CODE.get(clean_name)
+
+
+def compute_gst_check(invoice: Invoice) -> str:
+    """
+    Computes statutory GST compliance check status string:
+    - Intra-State (CGST + SGST)
+    - Inter-State (IGST)
+    - Tax Type Mismatch (e.g. IGST on same-state or CGST/SGST on inter-state)
+    - Missing Buyer GSTIN
+    - N/A / Non-GST
+    """
+    v_gstin = getattr(invoice, "vendor_gstin", None)
+    b_gstin = getattr(invoice, "buyer_gstin", None) or getattr(invoice, "customer_gstin", None)
+    pos = getattr(invoice, "place_of_supply", None)
+    curr = (invoice.currency or "INR").upper()
+
+    has_cgst_sgst = (invoice.cgst is not None and invoice.cgst > 0) or (invoice.sgst is not None and invoice.sgst > 0)
+    has_igst = invoice.igst is not None and invoice.igst > 0
+    has_any_gst = has_cgst_sgst or has_igst or (invoice.tax is not None and invoice.tax > 0 and curr == "INR")
+
+    # If foreign or no GST detected anywhere
+    if not v_gstin and not has_any_gst and curr != "INR":
+        return "N/A / Non-GST"
+
+    if not v_gstin:
+        return "N/A / Non-GST" if not has_any_gst else "Missing Vendor GSTIN"
+
+    v_state = v_gstin[:2] if len(v_gstin) >= 2 else None
+    pos_state = normalize_pos_state_code(pos) or (b_gstin[:2] if b_gstin and len(b_gstin) >= 2 else None)
+    has_buyer = bool(b_gstin and str(b_gstin).strip())
+
+    if v_state and pos_state:
+        if v_state == pos_state:  # Intra-state
+            if has_igst:
+                return "Tax Type Mismatch (IGST on intra-state)"
+            if has_cgst_sgst:
+                return "Intra-State (CGST + SGST)" if has_buyer else "Intra-State (CGST + SGST) - Missing Buyer GSTIN"
+            return "Intra-State (CGST + SGST)" if has_buyer else "Intra-State - Missing Buyer GSTIN"
+        else:  # Inter-state
+            if has_cgst_sgst:
+                return "Tax Type Mismatch (CGST/SGST on inter-state)"
+            if has_igst:
+                return "Inter-State (IGST)" if has_buyer else "Inter-State (IGST) - Missing Buyer GSTIN"
+            return "Inter-State (IGST)" if has_buyer else "Inter-State - Missing Buyer GSTIN"
+
+    if has_cgst_sgst and not has_igst:
+        return "Intra-State (CGST + SGST)" if has_buyer else "Intra-State (CGST + SGST) - Missing Buyer GSTIN"
+    elif has_igst and not has_cgst_sgst:
+        return "Inter-State (IGST)" if has_buyer else "Inter-State (IGST) - Missing Buyer GSTIN"
+    elif has_cgst_sgst and has_igst:
+        return "Tax Type Mismatch (Both CGST/SGST and IGST)"
+
+    return "GST Registered" if has_buyer else "GST Registered - Missing Buyer GSTIN"
+
 # ISO 4217 standard 3-letter currency code (e.g., INR, USD, EUR, MYR)
 CURRENCY_REGEX = re.compile(r"^[A-Z]{3}$")
 
@@ -103,24 +212,30 @@ def check_totals(invoice: Invoice) -> list[ValidationIssue]:
     tax = invoice.tax if invoice.tax is not None else (sum(tax_components) if tax_components else 0.0)
 
     charges_sum = sum(c.amount for c in invoice.additional_charges)
+    disc = getattr(invoice, "discount", 0.0) or 0.0
+    rf = getattr(invoice, "rounding_or_fees", 0.0) or 0.0
 
     # 1. Tax-inclusive receipts: subtotal already equals total
-    if _close(subtotal, invoice.total) and charges_sum == 0:
+    if _close(subtotal, invoice.total) and charges_sum == 0 and disc == 0 and rf == 0:
         return []
 
-    # 2. Standard tax-exclusive or pre-tax discounts (subtotal is already net of discount):
+    # 2. Reconcile with explicit discount and rounding/fees: Subtotal - Discount + Tax + Rounding/Fees == Total
+    if _close(subtotal - disc + tax + rf, invoice.total) or abs((subtotal - disc + tax + rf) - invoice.total) <= ROUNDOFF_TOL:
+        return []
+
+    # 3. Standard tax-exclusive or pre-tax discounts (subtotal is already net of discount):
     #    subtotal + tax == total (e.g. ₹5529.60 + ₹276.48 == ₹5806.08)
     if _close(subtotal + tax, invoice.total):
         return []
 
-    # 3. Post-tax charges / adjustments (shipping, handling, or tips added to subtotal + tax):
+    # 4. Post-tax charges / adjustments (shipping, handling, or tips added to subtotal + tax):
     expected = subtotal + tax + charges_sum
     if _close(expected, invoice.total):
         return []
     if _close(subtotal + tax - charges_sum, invoice.total):
         return []
 
-    # 4. Commercial cash/paise round-off tolerance:
+    # 5. Commercial cash/paise round-off tolerance:
     if abs((subtotal + tax) - invoice.total) <= ROUNDOFF_TOL:
         return []
     if abs((subtotal + tax + charges_sum) - invoice.total) <= ROUNDOFF_TOL:

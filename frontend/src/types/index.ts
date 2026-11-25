@@ -4,6 +4,9 @@ export interface LineItem {
   unit_price?: number | null;
   total?: number | null;
   grouped_with?: string | null;
+  pre_tax_amount?: number | null;
+  tax_amount?: number | null;
+  gl_category?: string | null;
 }
 
 export interface HumanizedIssue {
@@ -19,6 +22,7 @@ export interface HumanizedIssue {
 }
 
 export interface InvoiceData {
+  document_id?: string | null;
   vendor_name?: string | null;
   invoice_date?: string | null;
   raw_invoice_date?: string | null;
@@ -26,8 +30,13 @@ export interface InvoiceData {
   currency?: string | null;
   pricing_structure?: string | null;
   document_type?: string | null;
+  gl_category?: string | null;
+  buyer_gstin?: string | null;
+  place_of_supply?: string | null;
   subtotal?: number | null;
+  discount?: number | null;
   tax?: number | null;
+  rounding_or_fees?: number | null;
   total?: number | null;
   vendor_gstin?: string | null;
   customer_gstin?: string | null;
@@ -39,6 +48,7 @@ export interface InvoiceData {
 
 export interface InvoiceSummaryItem {
   id: string;
+  document_id?: string | null;
   vendor_name: string;
   invoice_number: string;
   invoice_date?: string | null;
@@ -46,6 +56,12 @@ export interface InvoiceSummaryItem {
   imported_at?: string | null;
   currency: string;
   total: number | null;
+  discount?: number | null;
+  rounding_or_fees?: number | null;
+  gl_category?: string | null;
+  buyer_gstin?: string | null;
+  place_of_supply?: string | null;
+  gst_check?: string | null;
   status: string;
   needs_review: boolean;
   human_reviewed: boolean;
@@ -85,6 +101,7 @@ export interface ConfidenceNote {
 
 export interface InvoiceDetailResponse {
   id: string;
+  document_id?: string | null;
   source_file: string | null;
   source_type: string;
   pages_count: number;

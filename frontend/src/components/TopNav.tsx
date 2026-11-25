@@ -339,45 +339,38 @@ export const TopNav: React.FC<TopNavProps> = ({
           style={{ display: 'none' }}
         />
 
+        <div className="nav-divider" aria-hidden="true" />
+
         {/* Theme Toggle Button */}
         <button
+          className="icon-btn"
           type="button"
-          className="btn btn-secondary btn-sm icon-only"
           onClick={onToggleTheme}
+          aria-label="Toggle theme"
           title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
-          aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
         >
           {theme === 'dark' ? (
             <svg viewBox="0 0 16 16" aria-hidden="true">
               <path
-                d="M8 3a5 5 0 1 0 5 5 5 5 0 0 0-5-5zm0 8.5A3.5 3.5 0 1 1 11.5 8 3.5 3.5 0 0 1 8 11.5z"
-                fill="currentColor"
+                d="M13.5 9.6A5.5 5.5 0 0 1 6.4 2.5a5.5 5.5 0 1 0 7.1 7.1z"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinejoin="round"
               />
             </svg>
           ) : (
             <svg viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="8" cy="8" r="3" fill="none" stroke="currentColor" strokeWidth="1.4" />
               <path
-                d="M8 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM8 1v2M8 13v2M1 8h2M13 8h2M3.05 3.05l1.41 1.41M11.54 11.54l1.41 1.41M3.05 12.95l1.41-1.41M11.54 4.46l1.41-1.41"
+                d="M8 1.5v1.5M8 13v1.5M1.5 8h1.5M13 8h1.5M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1"
                 stroke="currentColor"
-                strokeWidth="1.3"
+                strokeWidth="1.4"
                 strokeLinecap="round"
               />
             </svg>
           )}
         </button>
-
-        <div className="nav-divider" aria-hidden="true" />
-
-        {/* Reviewer Profile */}
-        <div className="user-profile" title="Current Reviewer: Priya Sharma (AP Finance)">
-          <span className="user-avatar" aria-hidden="true">
-            PS
-          </span>
-          <div className="user-info">
-            <span className="user-name">Priya Sharma</span>
-            <span className="user-role">AP Finance</span>
-          </div>
-        </div>
       </div>
     </header>
   );
