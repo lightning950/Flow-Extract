@@ -68,6 +68,9 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
         vendor_name: inv.vendor_name || '',
         vendor_gstin: inv.vendor_gstin || '',
         customer_gstin: inv.customer_gstin || '',
+        buyer_gstin: inv.buyer_gstin || inv.customer_gstin || '',
+        place_of_supply: inv.place_of_supply || '',
+        gl_category: inv.gl_category || 'Other',
         invoice_number: inv.invoice_number || '',
         invoice_date: inv.invoice_date || '',
         currency: inv.currency || 'INR',
@@ -810,15 +813,19 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                 </div>
 
                 <div className="prop">
-                  <label htmlFor="p-cgstin">Customer GSTIN</label>
+                  <label htmlFor="p-cgstin">Buyer GSTIN</label>
                   <div className="prop-val">
                     <input
                       id="p-cgstin"
                       className={`edit ${isFieldFlagged('customer_gstin') ? 'field-warn' : ''}`}
                       aria-describedby={isFieldFlagged('customer_gstin') ? 'warn-customer_gstin' : undefined}
-                      value={formData.customer_gstin || ''}
-                      placeholder="Optional"
-                      onChange={(e) => handleInputChange('customer_gstin', e.target.value.toUpperCase())}
+                      value={formData.buyer_gstin || formData.customer_gstin || ''}
+                      placeholder="Optional (15-digit GSTIN)"
+                      onChange={(e) => {
+                        const val = e.target.value.toUpperCase();
+                        handleInputChange('buyer_gstin', val);
+                        handleInputChange('customer_gstin', val);
+                      }}
                     />
                     {isFieldFlagged('customer_gstin') && (
                       <div id="warn-customer_gstin" className="field-warn-card" role="status">
@@ -845,6 +852,66 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                     )}
                   </div>
                 </div>
+
+                <div className="prop">
+                  <label htmlFor="p-pos">Place of Supply</label>
+                  <div className="prop-val">
+                    <input
+                      id="p-pos"
+                      className="edit"
+                      value={formData.place_of_supply || ''}
+                      placeholder="e.g. 27-Maharashtra"
+                      onChange={(e) => handleInputChange('place_of_supply', e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <div className="prop">
+                  <label htmlFor="p-gl-cat">GL Category</label>
+                  <div className="prop-val">
+                    <select
+                      id="p-gl-cat"
+                      className="edit"
+                      value={formData.gl_category || 'Other'}
+                      onChange={(e) => handleInputChange('gl_category', e.target.value)}
+                    >
+                      {[
+                        'IT Hardware',
+                        'Software & SaaS',
+                        'Telecom & Internet',
+                        'Travel & Lodging',
+                        'Food & Dining',
+                        'Insurance & Finance',
+                        'Utilities',
+                        'Other',
+                      ].map((cat) => (
+                        <option key={cat} value={cat}>
+                          {cat}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {invoice?.gst_check && (
+                  <div className="prop">
+                    <label>GST Check</label>
+                    <div className="prop-val">
+                      <span
+                        className={`badge ${
+                          invoice.gst_check.includes('Mismatch')
+                            ? 'err'
+                            : invoice.gst_check.includes('Missing')
+                            ? 'warn'
+                            : 'ok'
+                        }`}
+                        style={{ fontSize: '11px', padding: '2px 8px' }}
+                      >
+                        {invoice.gst_check}
+                      </span>
+                    </div>
+                  </div>
+                )}
 
                 <div className="prop">
                   <label htmlFor="p-curr">Currency</label>

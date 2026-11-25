@@ -804,6 +804,9 @@ export const Queue: React.FC<QueueProps> = ({
                       ) : inv.is_duplicate ? (
                         <span className="row-dup-tag"> · Duplicate</span>
                       ) : null}
+                      {inv.gl_category && inv.gl_category !== 'Other' ? (
+                        <span className="row-gl-tag"> · {inv.gl_category}</span>
+                      ) : null}
                       {!inv.rejected && inv.low_confidence_count && inv.low_confidence_count > 0 ? (
                         <span className="row-uncertain-pill" title={`${inv.low_confidence_count} low-confidence field(s)`}>
                           <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
@@ -896,6 +899,9 @@ export const Queue: React.FC<QueueProps> = ({
                     <span className="row-rejected-tag"> · Rejected</span>
                   ) : inv.is_duplicate ? (
                     <span className="row-dup-tag"> · Duplicate</span>
+                  ) : null}
+                  {inv.gl_category && inv.gl_category !== 'Other' ? (
+                    <span className="row-gl-tag"> · {inv.gl_category}</span>
                   ) : null}
                   {!inv.rejected && inv.low_confidence_count && inv.low_confidence_count > 0 ? (
                     <span className="row-uncertain-pill" title={`${inv.low_confidence_count} low-confidence field(s)`}>

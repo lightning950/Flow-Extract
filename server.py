@@ -273,6 +273,7 @@ def get_invoice_detail(invoice_id: str):
         "pages_count": pages_count,
         "email_text": email_text,
         "invoice": inv.model_dump(),
+        "gst_check": compute_gst_check(inv),
         "needs_review": res.needs_review,
         "human_reviewed": res.human_reviewed,
         "rejected": getattr(res, "rejected", False),

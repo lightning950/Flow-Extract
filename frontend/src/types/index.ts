@@ -107,6 +107,7 @@ export interface InvoiceDetailResponse {
   pages_count: number;
   email_text: string | null;
   invoice: InvoiceData;
+  gst_check?: string | null;
   needs_review: boolean;
   human_reviewed: boolean;
   rejected?: boolean;
