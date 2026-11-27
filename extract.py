@@ -188,14 +188,26 @@ class Invoice(BaseModel):
             # Auto-infer discount and rounding_or_fees from additional_charges if not explicitly set
             charges = data.get("additional_charges") or []
             if isinstance(charges, list):
+                fee_keywords = ("round", "fee", "service", "delivery", "convenience", "packaging", "shipping", "handling", "tip")
                 if data.get("discount") is None or data.get("discount") == 0.0:
-                    discounts = [abs(c.get("amount", 0.0)) for c in charges if isinstance(c, dict) and c.get("amount", 0.0) < 0]
+                    discounts = [
+                        abs(c.get("amount", 0.0))
+                        for c in charges
+                        if isinstance(c, dict)
+                        and c.get("amount", 0.0) < 0
+                        and "round" not in str(c.get("label", "")).lower()
+                    ]
                     if discounts:
-                        data["discount"] = sum(discounts)
+                        data["discount"] = round(sum(discounts), 2)
                 if data.get("rounding_or_fees") is None or data.get("rounding_or_fees") == 0.0:
-                    fees = [c.get("amount", 0.0) for c in charges if isinstance(c, dict) and c.get("amount", 0.0) > 0 and any(k in c.get("label", "").lower() for k in ["round", "fee", "delivery", "convenience"])]
+                    fees = [
+                        c.get("amount", 0.0)
+                        for c in charges
+                        if isinstance(c, dict)
+                        and any(k in str(c.get("label", "")).lower() for k in fee_keywords)
+                    ]
                     if fees:
-                        data["rounding_or_fees"] = sum(fees)
+                        data["rounding_or_fees"] = round(sum(fees), 2)
         return data
 
 class FieldConfidence(BaseModel):
@@ -411,6 +423,7 @@ def extract_invoice(ingested: IngestedFile) -> ExtractionResult | None:
         result.validation_issues,
         result.field_confidences,
         result.human_reviewed,
+        invoice=result.invoice,
     )
     return result
 

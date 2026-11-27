@@ -898,16 +898,16 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                     <label>GST Check</label>
                     <div className="prop-val">
                       <span
-                        className={`badge ${
+                        className={`gst-check-badge ${
                           invoice.gst_check.includes('Mismatch')
                             ? 'err'
                             : invoice.gst_check.includes('Missing')
                             ? 'warn'
                             : 'ok'
                         }`}
-                        style={{ fontSize: '11px', padding: '2px 8px' }}
                       >
-                        {invoice.gst_check}
+                        <span className="gst-check-dot" aria-hidden="true" />
+                        <span>{invoice.gst_check}</span>
                       </span>
                     </div>
                   </div>

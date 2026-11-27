@@ -22,7 +22,7 @@ import pandas as pd
 from fastapi import HTTPException
 
 from server import export_excel, ExportExcelRequest
-from ui_logic import load_results
+from ui_logic import load_results, compute_kpis
 from audit_log import get_events
 
 
@@ -98,9 +98,9 @@ class TestFilteredExport(unittest.TestCase):
             num = (res.invoice.invoice_number or "").strip().lower()
             if v and num:
                 if (v, num) in tracker:
-                    dup_pair = (tracker[(v, num)], jp.stem)
+                    dup_pair = (tracker[(v, num)][0], jp.stem, tracker[(v, num)][1])
                     break
-                tracker[(v, num)] = jp.stem
+                tracker[(v, num)] = (jp.stem, res.document_id)
 
         if dup_pair:
             # Export both in order
@@ -112,8 +112,8 @@ class TestFilteredExport(unittest.TestCase):
             self.assertEqual(len(df_inv), 2)
             # First occurrence should have blank Duplicate Of
             self.assertTrue(pd.isna(df_inv["Duplicate Of"].iloc[0]) or df_inv["Duplicate Of"].iloc[0] == "")
-            # Second occurrence should name the first one
-            self.assertEqual(df_inv["Duplicate Of"].iloc[1], dup_pair[0])
+            # Second occurrence should name the first one's Document ID
+            self.assertEqual(df_inv["Duplicate Of"].iloc[1], dup_pair[2])
 
     def test_difference_formula_and_formatting(self):
         response = export_excel(None)
@@ -267,7 +267,7 @@ class TestFilteredExport(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
 
         df_items = pd.read_excel(io.BytesIO(response.body), sheet_name="Itemized_Lines")
-        for col in ["Line Pre-Tax Amount", "Line Tax Amount", "Line Total"]:
+        for col in ["Line Pre-Tax Amount", "Line Total"]:
             self.assertIn(col, df_items.columns)
 
     def test_phase1_rejected_records_have_non_empty_reason(self):
@@ -285,7 +285,7 @@ class TestFilteredExport(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
 
         df_inv = pd.read_excel(io.BytesIO(response.body), sheet_name="Invoices_Summary")
-        for col in ["GL Category", "Buyer GSTIN", "Place of Supply", "GST Check"]:
+        for col in ["GL Category", "GST Check"]:
             self.assertIn(col, df_inv.columns)
 
         df_items = pd.read_excel(io.BytesIO(response.body), sheet_name="Itemized_Lines")
@@ -394,7 +394,53 @@ class TestFilteredExport(unittest.TestCase):
         self.assertIn("Needs Review Count", info_dict)
         self.assertIn("Rejected Count", info_dict)
         self.assertIn("Duplicates Flagged", info_dict)
-        self.assertIn("Reconciliation Anomaly Count (Diff != 0)", info_dict)
+        self.assertIn("Difference != 0 Rows", info_dict)
+        self.assertNotIn("Reconciliation Anomaly Count (Diff != 0)", info_dict)
+
+    def test_dates_are_numeric(self):
+        import datetime as dt
+        response = export_excel(None)
+        self.assertEqual(response.status_code, 200)
+
+        wb = openpyxl.load_workbook(io.BytesIO(response.body), data_only=False)
+        ws_sum = wb["Invoices_Summary"]
+        date_col = next(c for c in range(1, ws_sum.max_column + 1) if ws_sum.cell(row=1, column=c).value == "Date")
+        found_date = False
+        for r in range(2, ws_sum.max_row + 1):
+            val = ws_sum.cell(row=r, column=date_col).value
+            if val is not None:
+                found_date = True
+                self.assertIsInstance(val, (dt.date, dt.datetime))
+                self.assertEqual(ws_sum.cell(row=r, column=date_col).number_format, "DD-MMM-YYYY")
+        self.assertTrue(found_date)
+
+        ws_items = wb["Itemized_Lines"]
+        item_date_col = next(c for c in range(1, ws_items.max_column + 1) if ws_items.cell(row=1, column=c).value == "Invoice Date")
+        for r in range(2, min(ws_items.max_row + 1, 20)):
+            val = ws_items.cell(row=r, column=item_date_col).value
+            if val is not None:
+                self.assertIsInstance(val, (dt.date, dt.datetime))
+                self.assertEqual(ws_items.cell(row=r, column=item_date_col).number_format, "DD-MMM-YYYY")
+
+    def test_empty_columns_dropped(self):
+        response = export_excel(None)
+        self.assertEqual(response.status_code, 200)
+
+        df_inv = pd.read_excel(io.BytesIO(response.body), sheet_name="Invoices_Summary")
+        df_items = pd.read_excel(io.BytesIO(response.body), sheet_name="Itemized_Lines")
+
+        self.assertNotIn("Buyer GSTIN", df_inv.columns)
+        self.assertNotIn("Place of Supply", df_inv.columns)
+        self.assertNotIn("Line Tax Amount", df_items.columns)
+
+    def test_stp_matches_header_badge(self):
+        response = export_excel(None)
+        self.assertEqual(response.status_code, 200)
+
+        df_info = pd.read_excel(io.BytesIO(response.body), sheet_name="Export_Info")
+        info_dict = dict(zip(df_info["Property"], df_info["Value"]))
+        kpis = compute_kpis(self.all_results)
+        self.assertEqual(info_dict.get("Straight-Through Processing (STP) Rate"), f"{kpis['stp_rate']:.1f}%")
 
 
 if __name__ == "__main__":

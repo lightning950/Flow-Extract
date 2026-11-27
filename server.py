@@ -221,6 +221,7 @@ def get_invoice_detail(invoice_id: str):
             fresh_issues,
             res.field_confidences,
             res.human_reviewed,
+            invoice=inv,
         )
         if fresh_needs_review != res.needs_review or len(fresh_issues) != len(res.validation_issues):
             res.validation_issues = fresh_issues
@@ -363,6 +364,7 @@ async def upload_invoice(file: UploadFile = File(...)):
                 extraction_result.validation_issues,
                 extraction_result.field_confidences,
                 extraction_result.human_reviewed,
+                invoice=extraction_result.invoice,
             )
             if not extraction_result.imported_at:
                 extraction_result.imported_at = datetime.now(timezone.utc).isoformat()
@@ -484,6 +486,7 @@ def reject_invoice(invoice_id: str, body: RejectRequest = RejectRequest()):
                     fresh,
                     o_res.field_confidences,
                     o_res.human_reviewed,
+                    invoice=o_res.invoice,
                 )
                 other_path.write_text(o_res.model_dump_json(indent=2), encoding="utf-8")
         except Exception:
@@ -520,6 +523,7 @@ def restore_invoice(invoice_id: str):
         fresh_issues,
         res.field_confidences,
         res.human_reviewed,
+        invoice=res.invoice,
     )
     json_path.write_text(res.model_dump_json(indent=2), encoding="utf-8")
 
@@ -562,6 +566,7 @@ def restore_invoice(invoice_id: str):
                     fresh,
                     o_res.field_confidences,
                     o_res.human_reviewed,
+                    invoice=o_res.invoice,
                 )
                 other_path.write_text(o_res.model_dump_json(indent=2), encoding="utf-8")
         except Exception:

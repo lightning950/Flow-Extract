@@ -80,6 +80,7 @@ def load_results() -> list[tuple[Path | None, Path, ExtractionResult]]:
                 fresh_issues,
                 result.field_confidences,
                 result.human_reviewed,
+                invoice=result.invoice,
             )
             if fresh_needs_review != result.needs_review or len(fresh_issues) != len(result.validation_issues):
                 result.validation_issues = fresh_issues
@@ -121,7 +122,8 @@ def compute_kpis(results: list[tuple[Path | None, Path, ExtractionResult]]) -> d
         1 for _, _, r in results
         if not r.needs_review and not getattr(r, "rejected", False) and not getattr(r, "human_reviewed", False)
     )
-    stp_rate = ((auto_approved) / total_docs * 100) if total_docs > 0 else 0.0
+    non_rejected = total_docs - rejected_count
+    stp_rate = ((auto_approved) / non_rejected * 100) if non_rejected > 0 else 0.0
 
     spend_inr = 0.0
     spend_usd = 0.0
@@ -286,7 +288,7 @@ def generate_export_excel(
                 duplicate_of = seen_duplicates[key]
                 duplicate_count += 1
             else:
-                seen_duplicates[key] = json_path.stem
+                seen_duplicates[key] = doc_id
 
         # Track Difference for export info (Subtotal - Discount + Tax Total + Rounding/Fees - Total Amount)
         sub_val = inv.subtotal if inv.subtotal is not None else 0.0
@@ -298,17 +300,18 @@ def generate_export_excel(
         if abs(diff_val) > 0.01:
             diff_count += 1
 
-        # Format date as ISO YYYY-MM-DD or empty blank
-        date_str = ""
+        # Parse date as real Python date object for numeric Excel date cells
+        date_val: dt_date | None = None
         if inv.invoice_date:
-            if hasattr(inv.invoice_date, "strftime"):
-                date_str = inv.invoice_date.strftime("%Y-%m-%d")
+            if isinstance(inv.invoice_date, dt_datetime):
+                date_val = inv.invoice_date.date()
+            elif isinstance(inv.invoice_date, dt_date):
+                date_val = inv.invoice_date
             else:
                 try:
-                    d_parsed = dt_datetime.fromisoformat(str(inv.invoice_date)).date()
-                    date_str = d_parsed.strftime("%Y-%m-%d")
+                    date_val = dt_datetime.fromisoformat(str(inv.invoice_date)).date()
                 except Exception:
-                    date_str = str(inv.invoice_date)
+                    date_val = None
 
         # Enforce non-empty rejection reason on Rejected records
         rej_reason = getattr(res, "rejection_reason", None)
@@ -330,7 +333,7 @@ def generate_export_excel(
             "Source Type": src_path.suffix.lower().replace(".", "") if src_path else "",
             "Vendor": inv.vendor_name or "",
             "Invoice Number": inv.invoice_number or "",
-            "Date": date_str,
+            "Date": date_val,
             "Currency": (inv.currency or "INR").upper(),
             "Document Type": doc_type,
             "GL Category": gl_cat,
@@ -371,7 +374,7 @@ def generate_export_excel(
                 "Source File Name": json_path.stem,
                 "Invoice Number": inv.invoice_number or "",
                 "Vendor": inv.vendor_name or "",
-                "Invoice Date": date_str,
+                "Invoice Date": date_val,
                 "Currency": (inv.currency or "INR").upper(),
                 "Line #": idx,
                 "Description": item.description or "",
@@ -388,6 +391,33 @@ def generate_export_excel(
     with pd.ExcelWriter(output_buffer, engine="openpyxl") as writer:
         df_inv = pd.DataFrame(inv_rows)
         df_items = pd.DataFrame(item_rows)
+
+        # Drop columns that are empty for every exported row (preserving core formula/status columns)
+        def _is_col_empty(series: pd.Series) -> bool:
+            for v in series:
+                if v is not None and not pd.isna(v):
+                    if isinstance(v, str):
+                        if v.strip() != "":
+                            return False
+                    else:
+                        return False
+            return True
+
+        core_inv_cols = {
+            "Document ID", "Source File Name", "Vendor", "Invoice Number", "Date",
+            "Currency", "Document Type", "GL Category", "GST Check",
+            "Subtotal", "Discount", "Tax Total", "Rounding / Fees", "Total Amount",
+            "Difference", "Status", "Rejection Reason", "Duplicate Of",
+            "Issues Count", "Line Items Count", "Model Used",
+        }
+        empty_inv_cols = [c for c in df_inv.columns if c not in core_inv_cols and _is_col_empty(df_inv[c])]
+        if empty_inv_cols:
+            df_inv = df_inv.drop(columns=empty_inv_cols)
+
+        if not df_items.empty:
+            empty_item_cols = [c for c in df_items.columns if _is_col_empty(df_items[c])]
+            if empty_item_cols:
+                df_items = df_items.drop(columns=empty_item_cols)
 
         df_inv.to_excel(writer, sheet_name="Invoices_Summary", index=False)
         df_items.to_excel(writer, sheet_name="Itemized_Lines", index=False)
@@ -450,7 +480,10 @@ def generate_export_excel(
                 elif col_name in int_cols:
                     cell.number_format = "#,##0"
                     cell.alignment = Alignment(horizontal="right")
-                elif col_name in {"Date", "Currency", "Status", "Source Type", "Document Type", "GL Category", "Place of Supply", "GST Check"}:
+                elif col_name == "Date":
+                    cell.number_format = "DD-MMM-YYYY"
+                    cell.alignment = Alignment(horizontal="center")
+                elif col_name in {"Currency", "Status", "Source Type", "Document Type", "GL Category", "Place of Supply", "GST Check"}:
                     cell.alignment = Alignment(horizontal="center")
 
         # Conditional formatting rule on Difference column for dynamic spreadsheet recalculations
@@ -595,17 +628,22 @@ def generate_export_excel(
                 if col_name in item_money_cols:
                     cell.number_format = "#,##0.00"
                     cell.alignment = Alignment(horizontal="right")
-                elif col_name in {"Invoice Date", "Currency", "Line #", "GL Category"}:
+                elif col_name == "Invoice Date":
+                    cell.number_format = "DD-MMM-YYYY"
+                    cell.alignment = Alignment(horizontal="center")
+                elif col_name in {"Currency", "Line #", "GL Category"}:
                     cell.alignment = Alignment(horizontal="center")
 
         # -------------------------------------------------------------
         # 5. Export_Info Sheet
         # -------------------------------------------------------------
-        auto_appr_count = sum(1 for r in inv_rows if r.get("Status") == "Auto-Approved")
+        kpis = compute_kpis(results)
+        auto_appr_count = kpis["auto_approved"]
         human_corr_count = sum(1 for r in inv_rows if r.get("Status") == "Human Corrected")
-        needs_rev_count = sum(1 for r in inv_rows if r.get("Status") == "Needs Review")
-        rejected_count = sum(1 for r in inv_rows if r.get("Status") == "Rejected")
-        stp_pct = f"{(auto_appr_count / len(results) * 100):.1f}%" if results else "0.0%"
+        needs_rev_count = kpis["needs_review"]
+        rejected_count = kpis["rejected_count"]
+        stp_pct = f"{kpis['stp_rate']:.1f}%"
+        distinct_gl_cats = sorted(list({r.get("GL Category") or "Other" for r in inv_rows}))
 
         info_rows = [
             {"Property": "Export Time (UTC)", "Value": (export_info or {}).get("export_time_utc", "")},
@@ -621,10 +659,9 @@ def generate_export_excel(
             {"Property": "Straight-Through Processing (STP) Rate", "Value": stp_pct},
             {"Property": "Itemized Lines Count", "Value": len(item_rows)},
             {"Property": "Currencies Present", "Value": ", ".join(currencies)},
-            {"Property": "GL Categories Active", "Value": len(category_pairs)},
+            {"Property": "GL Categories Active", "Value": len(distinct_gl_cats)},
             {"Property": "Duplicates Flagged", "Value": duplicate_count},
             {"Property": "Difference != 0 Rows", "Value": diff_count},
-            {"Property": "Reconciliation Anomaly Count (Diff != 0)", "Value": diff_count},
             {"Property": "Totals Rule", "Value": "Totals exclude rejected and duplicates"},
         ]
         df_info = pd.DataFrame(info_rows)
@@ -689,6 +726,7 @@ def save_correction(
         corrected_result.validation_issues,
         corrected_result.field_confidences,
         corrected_result.human_reviewed,
+        invoice=corrected_result.invoice,
     )
     json_path.write_text(corrected_result.model_dump_json(indent=2), encoding="utf-8")
     return corrected_result

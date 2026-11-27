@@ -128,23 +128,23 @@ def compute_gst_check(invoice: Invoice) -> str:
             if has_igst:
                 return "Tax Type Mismatch (IGST on intra-state)"
             if has_cgst_sgst:
-                return "Intra-State (CGST + SGST)" if has_buyer else "Intra-State (CGST + SGST) - Missing Buyer GSTIN"
-            return "Intra-State (CGST + SGST)" if has_buyer else "Intra-State - Missing Buyer GSTIN"
+                return "Intra-State (CGST + SGST)"
+            return "Intra-State (CGST + SGST)"
         else:  # Inter-state
             if has_cgst_sgst:
                 return "Tax Type Mismatch (CGST/SGST on inter-state)"
             if has_igst:
-                return "Inter-State (IGST)" if has_buyer else "Inter-State (IGST) - Missing Buyer GSTIN"
-            return "Inter-State (IGST)" if has_buyer else "Inter-State - Missing Buyer GSTIN"
+                return "Inter-State (IGST)"
+            return "Inter-State (IGST)"
 
     if has_cgst_sgst and not has_igst:
-        return "Intra-State (CGST + SGST)" if has_buyer else "Intra-State (CGST + SGST) - Missing Buyer GSTIN"
+        return "Intra-State (CGST + SGST)"
     elif has_igst and not has_cgst_sgst:
-        return "Inter-State (IGST)" if has_buyer else "Inter-State (IGST) - Missing Buyer GSTIN"
+        return "Inter-State (IGST)"
     elif has_cgst_sgst and has_igst:
         return "Tax Type Mismatch (Both CGST/SGST and IGST)"
 
-    return "GST Registered" if has_buyer else "GST Registered - Missing Buyer GSTIN"
+    return "GST Registered"
 
 # ISO 4217 standard 3-letter currency code (e.g., INR, USD, EUR, MYR)
 CURRENCY_REGEX = re.compile(r"^[A-Z]{3}$")

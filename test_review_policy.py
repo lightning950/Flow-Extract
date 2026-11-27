@@ -72,6 +72,16 @@ class TestReviewPolicy(unittest.TestCase):
         confidences_low_gate = [{"field": "invoice_date", "confidence": "low"}]
         self.assertTrue(compute_needs_review(issues_clean, confidences_low_gate, human_reviewed=False))
 
+    def test_difference_routes_to_review(self):
+        # Nonzero Difference outside +/- 0.01 routes to Review when not human_reviewed
+        inv_gap = {"subtotal": 100.0, "discount": 0.0, "tax": 18.0, "rounding_or_fees": 0.0, "total": 120.0}
+        self.assertTrue(compute_needs_review([], [], human_reviewed=False, invoice=inv_gap))
+        # Human reviewed clears Difference gating
+        self.assertFalse(compute_needs_review([], [], human_reviewed=True, invoice=inv_gap))
+        # Within +/- 0.01 tolerance passes
+        inv_ok = {"subtotal": 100.0, "discount": 0.0, "tax": 18.0, "rounding_or_fees": 0.0, "total": 118.01}
+        self.assertFalse(compute_needs_review([], [], human_reviewed=False, invoice=inv_ok))
+
 
 if __name__ == "__main__":
     unittest.main()
