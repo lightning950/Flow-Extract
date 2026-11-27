@@ -16,7 +16,11 @@ Covers:
 """
 
 import io
+import os
+import shutil
+import tempfile
 import unittest
+from pathlib import Path
 import openpyxl
 import pandas as pd
 from fastapi import HTTPException
@@ -29,9 +33,20 @@ from audit_log import get_events
 class TestFilteredExport(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls._temp_audit_dir = tempfile.mkdtemp()
+        cls._prev_audit_env = os.environ.get("INVOICE_AUDIT_DIR")
+        os.environ["INVOICE_AUDIT_DIR"] = cls._temp_audit_dir
         cls.all_results = load_results()
         assert len(cls.all_results) >= 2, "Need at least 2 test invoices in output/"
         cls.all_ids = [json_path.stem for _, json_path, _ in cls.all_results]
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._prev_audit_env is None:
+            os.environ.pop("INVOICE_AUDIT_DIR", None)
+        else:
+            os.environ["INVOICE_AUDIT_DIR"] = cls._prev_audit_env
+        shutil.rmtree(cls._temp_audit_dir, ignore_errors=True)
 
     def test_no_body_exports_all_with_newest_first_order(self):
         # Calling export_excel with None should export all invoices sorted newest date first
@@ -441,6 +456,22 @@ class TestFilteredExport(unittest.TestCase):
         info_dict = dict(zip(df_info["Property"], df_info["Value"]))
         kpis = compute_kpis(self.all_results)
         self.assertEqual(info_dict.get("Straight-Through Processing (STP) Rate"), f"{kpis['stp_rate']:.1f}%")
+
+    def test_export_leaves_real_audit_dir_unchanged(self):
+        real_audit_dir = Path(__file__).resolve().parent / "audit"
+        before = {
+            p.name: (p.stat().st_size, p.stat().st_mtime_ns)
+            for p in real_audit_dir.glob("*.jsonl")
+        } if real_audit_dir.exists() else {}
+
+        response = export_excel(None)
+        self.assertEqual(response.status_code, 200)
+
+        after = {
+            p.name: (p.stat().st_size, p.stat().st_mtime_ns)
+            for p in real_audit_dir.glob("*.jsonl")
+        } if real_audit_dir.exists() else {}
+        self.assertEqual(before, after, "Test export must not modify real audit/ directory")
 
 
 if __name__ == "__main__":

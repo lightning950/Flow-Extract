@@ -128,7 +128,16 @@ export type AuditEventType =
   | 'rejected'
   | 'restored'
   | 'approved'
+  | 'confidence_cleared'
   | 'note_added';
+
+export interface ConfidenceClearedField {
+  name: string;
+  action: 'confirmed' | 'corrected';
+  before?: string | null;
+  after?: string | null;
+  confidence?: string;
+}
 
 export interface AuditRuleResult {
   rule_id: string;

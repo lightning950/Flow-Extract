@@ -22,6 +22,13 @@ AUDIT_DIR = Path(__file__).parent / "audit"
 _thread_lock = threading.Lock()
 
 
+def _get_audit_dir() -> Path:
+    env_dir = os.environ.get("INVOICE_AUDIT_DIR")
+    if env_dir:
+        return Path(env_dir)
+    return AUDIT_DIR
+
+
 def append_event(
     invoice_id: str,
     event_type: str,
@@ -34,8 +41,9 @@ def append_event(
     Appends a single immutable audit event to audit/{invoice_id}.jsonl.
     Uses concurrency locks to prevent corruption on simultaneous writes.
     """
-    AUDIT_DIR.mkdir(parents=True, exist_ok=True)
-    target_file = AUDIT_DIR / f"{invoice_id}.jsonl"
+    audit_dir = _get_audit_dir()
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    target_file = audit_dir / f"{invoice_id}.jsonl"
 
     event: dict[str, Any] = {
         "id": event_id or str(uuid.uuid4()),
@@ -61,7 +69,7 @@ def get_events(invoice_id: str) -> list[dict[str, Any]]:
     Reads all audit events for an invoice from audit/{invoice_id}.jsonl,
     returning them sorted by timestamp (ts) ascending.
     """
-    target_file = AUDIT_DIR / f"{invoice_id}.jsonl"
+    target_file = _get_audit_dir() / f"{invoice_id}.jsonl"
     if not target_file.exists():
         return []
 

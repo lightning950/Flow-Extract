@@ -603,21 +603,39 @@ def update_invoice(invoice_id: str, payload: dict[str, Any]):
     # Resolve low-confidence flags for fields that were edited or explicitly confirmed
     edited_fields: list[str] = []
     confirmed_logged: list[str] = []
+    cleared_field_records: list[dict[str, Any]] = []
     for fc in result.field_confidences:
         if str(getattr(fc, "confidence", "")).lower() == "low":
             f_name = fc.field
+            orig_conf = str(getattr(fc, "confidence", "")).lower()
+            old_val = getattr(old_inv, f_name, None)
+            old_str = old_val.isoformat() if hasattr(old_val, "isoformat") else (str(old_val) if old_val is not None else "")
             if f_name in confirmed_fields_set:
                 fc.confidence = "high"
                 fc.reason = "Confirmed by reviewer"
                 confirmed_logged.append(f_name)
+                cleared_field_records.append({
+                    "name": f_name,
+                    "action": "confirmed",
+                    "before": old_str,
+                    "after": old_str,
+                    "confidence": orig_conf,
+                })
             else:
-                old_val = getattr(old_inv, f_name, None)
                 new_val = payload.get(f_name, None)
+                new_str = new_val.isoformat() if hasattr(new_val, "isoformat") else (str(new_val) if new_val is not None else "")
                 # If field value was changed, mark as corrected
                 if str(old_val or "").strip() != str(new_val or "").strip():
                     fc.confidence = "high"
                     fc.reason = "Corrected by reviewer"
                     edited_fields.append(f_name)
+                    cleared_field_records.append({
+                        "name": f_name,
+                        "action": "corrected",
+                        "before": old_str,
+                        "after": new_str,
+                        "confidence": orig_conf,
+                    })
 
     # human_reviewed becomes true only when no gating low-confidence flags remain
     has_remaining_gating = any(
@@ -653,6 +671,7 @@ def update_invoice(invoice_id: str, payload: dict[str, Any]):
                     "confidence_cleared",
                     actor="local user",
                     payload={
+                        "fields": cleared_field_records,
                         "edited_fields": edited_fields,
                         "confirmed_fields": confirmed_logged,
                         "timestamp": datetime.now(timezone.utc).isoformat(),

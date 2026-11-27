@@ -1,6 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import type { InvoiceDetailResponse, InvoiceData, LineItem, AuditEvent } from '../types';
 import { formatMoney, formatDisplayDate, formatDateTime, formatRelativeTime } from '../utils/format';
+import {
+  filterAllowedAuditEvents,
+  formatConfidenceClearedPayload,
+  getAuditActorLabel,
+} from '../utils/activityTimeline';
 import { saveInvoiceCorrection, fetchInvoiceEvents, addInvoiceNote } from '../api/client';
 
 const CopyFilenameButton: React.FC<{ text: string }> = ({ text }) => {
@@ -353,6 +358,27 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
           relativeTime: relStr,
         };
 
+      case 'confidence_cleared': {
+        const { correctedLines, confirmedLine } = formatConfidenceClearedPayload(ev.payload);
+        return {
+          icon: 'check',
+          tone: 'ok',
+          content: (
+            <div style={{ display: 'grid', gap: '2px', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+              {correctedLines.map((line, i) => (
+                <div key={i}>{line}</div>
+              ))}
+              {confirmedLine && <div>{confirmedLine}</div>}
+              {correctedLines.length === 0 && !confirmedLine && (
+                <div>Cleared low-confidence flags</div>
+              )}
+            </div>
+          ),
+          time: timeStr,
+          relativeTime: relStr,
+        };
+      }
+
       case 'note_added':
         return {
           icon: 'pen',
@@ -375,13 +401,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
         };
 
       default:
-        return {
-          icon: 'spark',
-          tone: '',
-          content: <span>Recorded {ev.type} event</span>,
-          time: timeStr,
-          relativeTime: relStr,
-        };
+        return null;
     }
   };
 
@@ -432,8 +452,10 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
               </div>
             ) : (
               <div className="timeline">
-                {events.map((ev) => {
+                {filterAllowedAuditEvents(events).map((ev) => {
                   const details = renderEventDetails(ev);
+                  if (!details) return null;
+                  const actorLabel = getAuditActorLabel(ev);
                   return (
                     <div key={ev.id} className={`ev ${details.tone || ''}`}>
                       <span className="ev-icon">
@@ -475,7 +497,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
                       <div className="ev-text">
                         <div>{details.content}</div>
                         <span className="ev-time" title={details.relativeTime || undefined}>
-                          {details.time}
+                          {details.time} · {actorLabel}
                         </span>
                       </div>
                     </div>
