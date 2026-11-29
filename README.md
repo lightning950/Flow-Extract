@@ -1,30 +1,37 @@
-# FlowExtract
+# FlowExtract — AP Studio
 
-An Accounts Payable (AP) invoice extraction, deterministic validation, and human-in-the-loop review system.
+> **Extract with an LLM. Verify with deterministic accounting rules. Export reconciliation-ready Excel.**
 
-FlowExtract ingests PDFs, scanned images, and `.eml` email receipts, extracts structured line-item and tax data with Gemini, runs pure-Python accounting and Indian GST checks, routes exceptions to a review queue, and exports reconciliation-ready Excel workbooks.
+Most invoice OCR demos stop at *"look, the model returned JSON."* In real Accounts Payable (AP), that's where the actual problems start: a model can be 99% confident on a receipt whose subtotal + tax doesn't equal the total, miss a 10% service charge, charge IGST on an intra-state vendor, or silently pass a duplicate bill into payment.
+
+**FlowExtract** is a full-stack AP invoice processing and review studio built around a simple rule: **LLMs extract, Python verifies, and humans only touch the exceptions.**
+
+![FlowExtract AP Studio Workspace](docs/screenshots/review-workspace.jpg)
+*The 3-pane AP Studio: month-grouped document queue on the left, live PDF/image/email preview in the center, and inline audit & validation controls on the right.*
 
 ---
 
-## Architecture & Data Flow
+## How It Works
+
+Every uploaded PDF, image, or `.eml` email receipt moves through a deterministic pipeline before it can ever be auto-approved or exported:
 
 ```mermaid
 flowchart LR
-    A["Input Files<br/>PDF, Image, EML"] --> B["ingest.py<br/>Text or Base64 Pages"]
-    B --> C["extract.py<br/>Gemini Fallback Chain + Pydantic"]
-    C --> D["validate.py & review_policy.py<br/>Arithmetic, GSTIN, Duplicates"]
-    D --> E["output/*.json & audit/*.jsonl<br/>Extracted Records + Audit Log"]
-    E --> F["server.py + React UI<br/>Queue, Viewer, Inline Review"]
-    F --> G["Excel Workbook Export<br/>5 Sheets with Live Formulas"]
+    A["Input Document<br/>PDF, Image, EML"] --> B["ingest.py<br/>Text or Base64 Pages"]
+    B --> C["extract.py<br/>Gemini Fallback Chain<br/>+ Pydantic v2 Schema"]
+    C --> D["validate.py & review_policy.py<br/>Arithmetic, GSTIN Checksum,<br/>GST Split, Duplicates"]
+    D --> E["output/*.json<br/>+ audit/*.jsonl"]
+    E --> F["FastAPI + React Studio<br/>Queue, Viewer, Inline Edit"]
+    F --> G["Excel Export<br/>5 Sheets with Live Formulas"]
 ```
 
-### Review Routing Logic
+### The Deterministic Review Gate
 
-An LLM's confidence score can be wrong on arithmetic or statutory rules, so auto-approval is gated deterministically:
+Instead of trusting a model's self-reported confidence alone, `review_policy.py` enforces a single source of truth for whether a document needs human review:
 
 ```mermaid
 flowchart TD
-    Start["Extracted or Edited Invoice"] --> Checks["Run Deterministic Checks<br/>Totals, Line Items, GSTIN, GST Split, Dates, Currency, Duplicates"]
+    Start["Extracted or Edited Invoice"] --> Checks["Run Deterministic Checks<br/>Totals, Line Items, GSTIN Mod-36,<br/>CGST/SGST vs IGST, Dates, Duplicates"]
     Checks --> Err{"Any severity = error?"}
     Err -- Yes --> Review["Needs Review"]
     Err -- No --> Diff{"abs(Difference) > 0.01<br/>and not human_reviewed?"}
@@ -36,29 +43,50 @@ flowchart TD
 
 ---
 
-## Features
+## Walkthrough & Features
 
-- **Multi-Format Ingestion (`ingest.py`)**
-  - Handles native text PDFs, scanned PDFs (rendered via PyMuPDF), PNG/JPG/WebP images, and `.eml` email receipts.
-- **Structured LLM Extraction (`extract.py`)**
-  - Uses a model fallback chain (`gemini-3.5-flash-lite` → `gemini-3.1-flash-lite` → `gemini-3.5-flash`) with retry handling on transient errors and strict Pydantic v2 schema validation.
-  - Captures header totals, discounts, rounding/fees, CGST/SGST/IGST splits, GL expense categories, line items, and per-field confidence ratings.
-- **Deterministic Validation & GST Compliance (`validate.py`, `review_policy.py`)**
-  - **Reconciliation:** Verifies `Subtotal - Discount + Tax + Rounding/Fees - Total Amount` within `±0.01`, plus line-item sum and `qty × unit_price` checks.
-  - **Indian GSTIN & Tax Rules:** Validates 15-character domestic GSTIN Mod-36 checksums, OIDAR foreign supplier IDs (state `99`), and intra-state (`CGST + SGST`) vs. inter-state (`IGST`) consistency against Place of Supply.
-  - **Duplicate Detection:** Flags matching normalized vendor name + invoice number while keeping the earliest copy clean and excluding rejected bills.
-- **Review Workspace (`server.py`, `frontend/`)**
-  - Master-detail queue with search (vendor, invoice number, GSTIN, amount, date) and multi-facet filtering (`Needs Review`, `Approved`, `Rejected`, vendor, currency, date range).
-  - Side-by-side document preview (PDF page rendering, image, or parsed email) and inline editor with low-confidence field confirmation, reject/restore actions, and light/dark themes.
-- **Append-Only Audit Trail (`audit_log.py`)**
-  - Stores immutable per-invoice JSONL event logs (`received`, `extracted`, `validated`, `confidence_cleared`, `approved`, `rejected`, `restored`, `note_added`, `exported`), with a filtered Activity timeline and reviewer notes in the UI.
-- **Excel & CSV Export (`ui_logic.py`)**
-  - Supports full or filtered/client-ordered Excel export (`POST /api/export/excel`) with 5 sheets:
-    1. `Invoices_Summary` — live `Difference` formula, conditional highlighting, real Excel dates (`DD-MMM-YYYY`), duplicate references by `Document ID`, and automatic omission of all-empty columns.
-    2. `Spend_by_Category` — `COUNTIFS` / `SUMIFS` by `GL Category` and `Currency` (excluding rejected and duplicate records).
-    3. `Totals_by_Currency` — currency-wise counts, pre-tax subtotals, tax totals, and total amounts via formulas.
-    4. `Itemized_Lines` — line-level breakdown linked by `Document ID`.
-    5. `Export_Info` — export timestamps, active search/filters, STP rate, duplicate count, and anomaly count.
+### 1. Multi-Format Ingestion & Resilient Extraction
+- **Ingestion (`ingest.py`):** Normalizes native text PDFs (`pdfplumber`), scanned PDFs (rendered to images via PyMuPDF), PNG/JPG/WebP receipts, and `.eml` email receipts (like Epic Games or SaaS billing emails).
+- **Gemini Fallback Chain (`extract.py`):** Calls `gemini-3.5-flash-lite` → `gemini-3.1-flash-lite` → `gemini-3.5-flash` with retry backoff on transient errors (`429`, `5xx`, timeouts) and strict Pydantic v2 validation.
+- **Financial & Tax Normalization:** Automatically separates discounts, service charges, and rounding adjustments into `discount` and `rounding_or_fees`, infers `GL Category` (`IT Hardware`, `Software & SaaS`, `Telecom & Internet`, `Travel & Lodging`, `Food & Dining`, `Insurance & Finance`, `Utilities`, `Other`), and normalizes ambiguous `DD/MM/YYYY` vs. ISO dates.
+
+### 2. Deterministic Validation & Indian GST Checks (`validate.py`)
+- **Reconciliation Math:** Verifies `Subtotal - Discount + Tax + Rounding/Fees - Total Amount` within a `±0.01` tolerance, checks line-item sums against subtotal/total, and validates `qty × unit_price` (accounting for tax-inclusive retail pricing and promotional discounts).
+- **GSTIN & Place of Supply:** Validates 15-character domestic GSTINs with Mod-36 checksums, recognizes foreign OIDAR suppliers (state code `99`), and flags `Tax Type Mismatch` if `IGST` is billed intra-state or `CGST + SGST` is billed inter-state.
+- **Duplicate Detection:** Matches normalized vendor names (stripping `Pvt Ltd`, `Inc`, etc.) + normalized invoice numbers, keeping the earliest original clean and routing subsequent copies for review or rejection.
+
+### 3. Search, Multi-Facet Filtering & Filtered Export
+Analysts can slice the queue by status tab (`Review`, `Passed`, `Rejected`, `All`), search across vendor, invoice number, GSTIN, normalized amount, or date, and combine filters across date basis (`Invoice date` vs. `Date imported`), date range, multi-select vendors, and currency.
+
+![Filter Queue Popover](docs/screenshots/filter-queue.jpg)
+*Multi-facet filter popover with date basis toggle, searchable vendor multi-select, and currency filter.*
+
+When the queue is narrowed down (including switching to a single tab like `Rejected`), the top-bar **Export Excel** button turns into a split button showing the exact document count (`Export Excel 2`) so you can export either the filtered slice in its current order or the full dataset.
+
+![Filtered Queue and Split Export](docs/screenshots/filtered-export.jpg)
+*Active filter chip showing `2 of 50` matching documents and the split `Export Excel 2` action.*
+
+### 4. Immutable Audit Trail & Activity Timeline (`audit_log.py`)
+Every lifecycle event (`received`, `extracted`, `validated`, `confidence_cleared`, `approved`, `rejected`, `restored`, `note_added`, `exported`) is written to a thread-safe, append-only `audit/{invoice_id}.jsonl` log.
+
+In the **Activity** tab, reviewers see the clean chain of custody—system ingestion/extraction/validation steps labeled `system`, human approvals/overrides with the reviewer's identity, exact `before -> after` field corrections, and internal audit notes.
+
+![Activity Timeline and Audit Notes](docs/screenshots/activity-timeline.jpg)
+*Per-invoice Activity timeline showing system ingestion, Gemini model provenance, human approval, and audit note input.*
+
+### 5. 5-Sheet Accounting Excel Export (`ui_logic.py`)
+`POST /api/export/excel` generates a formatted `.xlsx` workbook built for accounting reconciliation rather than raw data dumping:
+
+![5-Sheet Excel Workbook Export](docs/screenshots/excel-export.jpg)
+*Exported `invoices_export.xlsx` with frozen headers, autofilters, `DD-MMM-YYYY` Excel dates, `Document ID` keys, and 5 structured sheets.*
+
+| Sheet | What's Inside |
+| :--- | :--- |
+| **`Invoices_Summary`** | 1 row per invoice keyed by `Document ID`, real Excel dates (`DD-MMM-YYYY`), live `=N(Sub)-N(Disc)+N(Tax)+N(Round)-N(Tot)` `Difference` formula with red conditional formatting when `abs > 0.01`, `Duplicate Of` referencing `Document ID`, and automatic omission of all-empty optional columns. |
+| **`Spend_by_Category`** | Dynamic `COUNTIFS` and `SUMIFS` grouped by `GL Category` and `Currency`, automatically excluding `Rejected` and duplicate rows. |
+| **`Totals_by_Currency`** | Currency-wise document count, pre-tax subtotal, tax total, and total amount via formulas (no invalid cross-currency grand total). |
+| **`Itemized_Lines`** | Line-item breakdown linked back to `Invoices_Summary` via `Document ID`. |
+| **`Export_Info`** | UTC & local timestamps, filtered state, active search/filters, STP rate (`Auto-Approved ÷ non-rejected`), duplicates flagged, and anomaly count. |
 
 ---
 
@@ -75,6 +103,7 @@ invoice_extractor/
 ├── server.py              # FastAPI REST API + static frontend serving
 ├── api/                   # Plain-English validation & confidence explainers
 ├── frontend/              # React + TypeScript + Vite review UI
+├── docs/screenshots/      # README screenshots
 ├── samples/               # Input invoices (PDF, images, EML)
 ├── output/                # Extracted JSON records
 ├── audit/                 # Per-invoice *.jsonl audit logs
@@ -86,9 +115,9 @@ invoice_extractor/
 ## Local Setup
 
 ### Prerequisites
-- Python 3.11+
-- Node.js 22+
-- A `GOOGLE_API_KEY` for Gemini extraction (not required to browse existing `output/` records or run tests)
+- **Python 3.11+**
+- **Node.js 22+**
+- A **`GOOGLE_API_KEY`** for Gemini extraction *(optional if you only want to browse the existing `output/` records, run tests, or test exports)*
 
 ### 1. Backend
 
@@ -102,7 +131,7 @@ python -m venv venv
 pip install -r requirements.txt
 ```
 
-Create a `.env` file from `.env.example` and add your `GOOGLE_API_KEY`:
+Create a `.env` file from `.env.example`:
 
 ```env
 GOOGLE_API_KEY=your_api_key_here
@@ -122,7 +151,7 @@ npm install
 npm run dev
 ```
 
-For production builds (`frontend/dist/` is automatically served by `server.py` when present):
+For production builds (`server.py` automatically serves `frontend/dist/` when present):
 
 ```bash
 cd frontend
@@ -131,7 +160,7 @@ npm run build
 
 ### 3. Batch CLI Extraction (Optional)
 
-To run extraction across everything in `samples/`:
+Run extraction across all documents in `samples/`:
 
 ```bash
 python extract.py
@@ -141,7 +170,7 @@ python extract.py
 
 ## Running Tests
 
-**Backend:**
+**Backend** *(isolated from the live `audit/` directory via `INVOICE_AUDIT_DIR`)*:
 
 ```bash
 python -m unittest test_review_policy.py test_audit_log.py test_validate.py test_export.py
