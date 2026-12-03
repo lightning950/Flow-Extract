@@ -1,5 +1,6 @@
 import React, { useRef, useState, useEffect } from 'react';
 import type { KPIs } from '../types';
+import type { BulkUploadState } from '../utils/uploadQueue';
 import { exportExcel } from '../api/client';
 import { getExportButtonState } from '../utils/exportState';
 
@@ -10,9 +11,11 @@ interface TopNavProps {
   searchQuery?: string;
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
-  onUploadFile: (file: File) => void;
-  isUploading: boolean;
-  uploadFileName: string;
+  bulkState: BulkUploadState;
+  onUploadFiles: (files: File[]) => void;
+  onCancelUpload: () => void;
+  onRetryFailed: () => void;
+  onResetUpload: () => void;
   showToast: (msg: string) => void;
 }
 
@@ -23,9 +26,11 @@ export const TopNav: React.FC<TopNavProps> = ({
   searchQuery,
   theme,
   onToggleTheme,
-  onUploadFile,
-  isUploading,
-  uploadFileName,
+  bulkState,
+  onUploadFiles,
+  onCancelUpload,
+  onRetryFailed,
+  onResetUpload,
   showToast,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -115,9 +120,9 @@ export const TopNav: React.FC<TopNavProps> = ({
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      onUploadFile(file);
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    if (files.length > 0) {
+      onUploadFiles(files);
     }
     setTimeout(() => {
       if (fileInputRef.current) {
@@ -125,6 +130,53 @@ export const TopNav: React.FC<TopNavProps> = ({
       }
     }, 500);
   };
+
+  // Auto-revert finished (0 failures) after ~2s, cancelled after ~2.5s
+  useEffect(() => {
+    if (bulkState.status === 'finished' && bulkState.failed === 0) {
+      const t = setTimeout(() => onResetUpload(), 2000);
+      return () => clearTimeout(t);
+    }
+    if (bulkState.status === 'cancelled') {
+      const t = setTimeout(() => onResetUpload(), 2500);
+      return () => clearTimeout(t);
+    }
+  }, [bulkState.status, bulkState.failed, onResetUpload]);
+
+  // Throttled aria-live polite announcement (at most once per second)
+  const [liveProgressText, setLiveProgressText] = useState('');
+  const lastLiveUpdateRef = useRef(0);
+  useEffect(() => {
+    let nextText = '';
+    if (bulkState.status === 'running') {
+      nextText = `Importing ${bulkState.done} of ${bulkState.total}`;
+    } else if (bulkState.status === 'finished') {
+      nextText =
+        bulkState.failed > 0
+          ? `${bulkState.done} imported, ${bulkState.failed} failed`
+          : `${bulkState.done} imported`;
+    } else if (bulkState.status === 'cancelled') {
+      nextText = `${bulkState.done} imported, cancelled`;
+    }
+
+    if (!nextText) {
+      setLiveProgressText('');
+      return;
+    }
+
+    const now = Date.now();
+    const elapsed = now - lastLiveUpdateRef.current;
+    if (bulkState.status !== 'running' || elapsed >= 1000) {
+      lastLiveUpdateRef.current = now;
+      setLiveProgressText(nextText);
+    } else {
+      const t = setTimeout(() => {
+        lastLiveUpdateRef.current = Date.now();
+        setLiveProgressText(nextText);
+      }, 1000 - elapsed);
+      return () => clearTimeout(t);
+    }
+  }, [bulkState.status, bulkState.done, bulkState.failed, bulkState.total]);
 
   const stpRate = kpis?.stp_rate ?? 90.5;
 
@@ -296,44 +348,100 @@ export const TopNav: React.FC<TopNavProps> = ({
           </button>
         )}
 
-        {/* Import Invoice Button */}
-        <button
-          type="button"
-          className="btn btn-primary btn-sm"
-          onClick={() => fileInputRef.current?.click()}
-          disabled={isUploading}
-          title="Upload and extract invoice (PDF, Image, EML)"
-        >
-          {isUploading ? (
-            <>
-              <span className="spinner-sm" aria-hidden="true" />
-              <span>Extracting {uploadFileName ? `${uploadFileName.slice(0, 12)}...` : '...'}</span>
-            </>
-          ) : (
-            <>
-              <svg viewBox="0 0 16 16" aria-hidden="true">
-                <path
-                  d="M8 3v7M5 5.5l3-2.5 3 2.5"
-                  stroke="currentColor"
-                  strokeWidth="1.4"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-                <path
-                  d="M3 10.5v1.5a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-1.5"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.4"
-                />
-              </svg>
-              <span>Import Invoice</span>
-            </>
-          )}
-        </button>
+        {/* Import Invoice Button (idle / running / finished / cancelled) */}
+        <span className="sr-only" aria-live="polite">{liveProgressText}</span>
+        {bulkState.status === 'running' ? (
+          (() => {
+            const total = Math.max(bulkState.total, 1);
+            const settled = bulkState.done + bulkState.failed;
+            const donePct = Math.min(100, (settled / total) * 100);
+            const inFlightPct = Math.min(100, ((settled + bulkState.activeFiles.length) / total) * 100);
+            return (
+              <div className="import-btn-running" title={`Importing ${bulkState.done} of ${bulkState.total}`}>
+                <span>
+                  Importing <span key={bulkState.done} className="import-count-fade">{bulkState.done}</span> / {bulkState.total}
+                </span>
+                <button
+                  type="button"
+                  className="import-cancel-btn"
+                  onClick={onCancelUpload}
+                  aria-label="Cancel remaining imports"
+                  title="Cancel remaining imports"
+                >
+                  <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                    <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                  </svg>
+                </button>
+                <div className="import-hairline" aria-hidden="true">
+                  <div className="import-hairline-inflight" style={{ width: `${inFlightPct}%` }} />
+                  <div className="import-hairline-done" style={{ width: `${donePct}%` }} />
+                </div>
+              </div>
+            );
+          })()
+        ) : bulkState.status === 'finished' && bulkState.failed > 0 ? (
+          <div className="import-status-with-retry">
+            <span>{bulkState.done} imported · {bulkState.failed} failed</span>
+            <button
+              type="button"
+              className="import-retry-btn"
+              onClick={onRetryFailed}
+              aria-label="Retry failed imports"
+            >
+              Retry
+            </button>
+          </div>
+        ) : bulkState.status === 'finished' && bulkState.failed === 0 ? (
+          <button
+            type="button"
+            className="btn btn-primary btn-sm import-btn"
+            onClick={() => fileInputRef.current?.click()}
+            title="Import invoices"
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            <span>{bulkState.done} imported</span>
+          </button>
+        ) : bulkState.status === 'cancelled' ? (
+          <button
+            type="button"
+            className="btn btn-primary btn-sm import-btn"
+            onClick={() => fileInputRef.current?.click()}
+            title="Import invoices"
+          >
+            <span>{bulkState.done} imported, cancelled</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn btn-primary btn-sm import-btn"
+            onClick={() => fileInputRef.current?.click()}
+            title="Upload and extract invoices (PDF, Image, EML)"
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path
+                d="M8 3v7M5 5.5l3-2.5 3 2.5"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <path
+                d="M3 10.5v1.5a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-1.5"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.4"
+              />
+            </svg>
+            <span>Import Invoice</span>
+          </button>
+        )}
 
         <input
           ref={fileInputRef}
           type="file"
+          multiple
           accept=".pdf,.png,.jpg,.jpeg,.webp,.eml"
           onChange={handleFileChange}
           style={{ display: 'none' }}

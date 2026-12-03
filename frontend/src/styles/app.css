@@ -32,6 +32,10 @@ kbd {
   overflow: hidden;
   background: var(--bg);
 }
+.app-shell.window-drag-active {
+  outline: 2px dashed var(--brand);
+  outline-offset: -4px;
+}
 
 .app-main {
   flex: 1;
@@ -202,6 +206,121 @@ kbd {
   align-items: center;
   gap: var(--sp-2);
   flex: none;
+}
+
+/* Import button states & 2px progress hairline */
+.import-btn {
+  position: relative;
+  min-width: 148px;
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+}
+.import-btn-running {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  position: relative;
+  min-width: 164px;
+  height: 30px;
+  padding: 0 6px 0 10px;
+  border-radius: var(--r-md);
+  background: var(--btn-bg);
+  color: var(--btn-fg);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+}
+.import-cancel-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: inherit;
+  opacity: 0.75;
+  flex: none;
+}
+.import-cancel-btn:hover {
+  opacity: 1;
+  background: color-mix(in srgb, var(--btn-fg) 16%, transparent);
+}
+.import-hairline {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: color-mix(in srgb, var(--btn-fg) 18%, transparent);
+  pointer-events: none;
+}
+.import-hairline-inflight {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  background: color-mix(in srgb, var(--btn-fg) 42%, transparent);
+  transition: width 220ms ease-out;
+}
+.import-hairline-done {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  background: var(--btn-fg);
+  transition: width 220ms ease-out;
+}
+.import-count-fade {
+  display: inline-block;
+  animation: import-fade-up 200ms ease-out;
+}
+@keyframes import-fade-up {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.import-status-with-retry {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 164px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.import-retry-btn {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--brand);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  cursor: pointer;
+}
+.import-retry-btn:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .nav-user {
@@ -1295,6 +1414,37 @@ kbd {
 .row-dot.pulsing {
   background: var(--brand);
   animation: pulse-dot 1.2s ease-in-out infinite;
+}
+.queue-waiting-line {
+  padding: 6px var(--sp-4) 6px calc(var(--sp-4) + 6px + var(--sp-3));
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  border-bottom: 1px solid var(--border);
+  font-variant-numeric: tabular-nums;
+}
+.row-upload-failed {
+  cursor: default;
+}
+.row-just-finished {
+  animation: row-enter 350ms ease-out, row-highlight-fade 1.4s ease-out;
+}
+@keyframes row-enter {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes row-highlight-fade {
+  from { background-color: var(--brand-soft); }
+  to { background-color: transparent; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .import-count-fade { animation: none; }
+  .import-hairline-inflight,
+  .import-hairline-done { transition: none; }
+  .row-just-finished { animation: row-enter-reduced 200ms ease-out; }
+  @keyframes row-enter-reduced {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
 }
 @keyframes pulse-dot {
   0% { transform: scale(0.9); opacity: 0.5; }

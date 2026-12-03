@@ -1,14 +1,14 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import type { KPIs, InvoiceSummaryItem, InvoiceDetailResponse } from './types';
 import {
   fetchMetrics,
   fetchInvoices,
   fetchInvoiceDetail,
   saveInvoiceCorrection,
-  uploadInvoiceFile,
   rejectInvoice,
   restoreInvoice,
 } from './api/client';
+import { useBulkUpload } from './hooks/useBulkUpload';
 import { TopNav } from './components/TopNav';
 import { Queue } from './components/Queue';
 import { Viewer } from './components/Viewer';
@@ -25,9 +25,9 @@ export function App() {
   const [isLoadingQueue, setIsLoadingQueue] = useState(true);
   const [isLoadingDetail, setIsLoadingDetail] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const [isUploading, setIsUploading] = useState(false);
-  const [uploadFileName, setUploadFileName] = useState('');
-  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [recentlyFinishedIds, setRecentlyFinishedIds] = useState<Set<string>>(new Set());
+  const [isWindowDragOver, setIsWindowDragOver] = useState(false);
+  const dragDepthRef = useRef(0);
   const [showDuplicateConfirm, setShowDuplicateConfirm] = useState(false);
   const [showRejectDialog, setShowRejectDialog] = useState(false);
   const [rejectionReason, setRejectionReason] = useState('');
@@ -215,45 +215,92 @@ export function App() {
     loadData();
   };
 
-  const handleUploadFile = async (file: File) => {
-    setIsUploading(true);
-    setUploadFileName(file.name);
-    setUploadError(null);
-    try {
-      const result = await uploadInvoiceFile(file);
+  const handleUploadComplete = useCallback(
+    async (result: { id: string; [key: string]: any }) => {
+      if (result?.id) {
+        setRecentlyFinishedIds((prev) => {
+          const next = new Set(prev);
+          next.add(result.id);
+          return next;
+        });
+        setTimeout(() => {
+          setRecentlyFinishedIds((prev) => {
+            if (!prev.has(result.id)) return prev;
+            const next = new Set(prev);
+            next.delete(result.id);
+            return next;
+          });
+        }, 1500);
+      }
       await loadData();
-      setSelectedId(result.id);
-      const isDup = result.humanized_issues?.some(
-        (i) => i.check === 'duplicate_invoice' || i.category === 'DUPLICATE'
-      );
-      if (isDup) {
-        showToast(
-          `Duplicate detected: matches existing bill for ${result.invoice?.vendor_name || 'vendor'}`
-        );
-      } else {
-        showToast(`'${file.name}' extracted & audited successfully`);
-      }
-    } catch (err: any) {
-      console.error('Invoice upload failed:', err);
-      let detail = 'Failed to extract invoice';
-      if (err.response?.data) {
-        if (typeof err.response.data === 'string') {
-          detail = err.response.data;
-        } else if (err.response.data.detail) {
-          detail = typeof err.response.data.detail === 'string'
-            ? err.response.data.detail
-            : JSON.stringify(err.response.data.detail);
-        }
-      } else if (err.message) {
-        detail = err.message;
-      }
-      setUploadError(detail);
-      showToast(`Import error: ${detail}`);
-    } finally {
-      setIsUploading(false);
-      setUploadFileName('');
+    },
+    [loadData]
+  );
+
+  const {
+    state: bulkState,
+    start: startBulkUpload,
+    cancel: cancelBulkUpload,
+    retryFailed: retryFailedUploads,
+    reset: resetBulkUpload,
+  } = useBulkUpload(handleUploadComplete);
+
+  useEffect(() => {
+    if (bulkState.droppedNotice) {
+      showToast(bulkState.droppedNotice);
     }
-  };
+  }, [bulkState.droppedNotice]);
+
+  // Window-wide drag and drop for files only (ignores text/image drags inside the page)
+  useEffect(() => {
+    const hasFiles = (e: DragEvent) =>
+      Array.from(e.dataTransfer?.types ?? []).includes('Files');
+
+    const onDragEnter = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      setIsWindowDragOver(true);
+    };
+
+    const onDragOver = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = 'copy';
+      }
+    };
+
+    const onDragLeave = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) {
+        setIsWindowDragOver(false);
+      }
+    };
+
+    const onDrop = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepthRef.current = 0;
+      setIsWindowDragOver(false);
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      if (files.length > 0) {
+        void startBulkUpload(files);
+      }
+    };
+
+    window.addEventListener('dragenter', onDragEnter);
+    window.addEventListener('dragover', onDragOver);
+    window.addEventListener('dragleave', onDragLeave);
+    window.addEventListener('drop', onDrop);
+    return () => {
+      window.removeEventListener('dragenter', onDragEnter);
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('dragleave', onDragLeave);
+      window.removeEventListener('drop', onDrop);
+    };
+  }, [startBulkUpload]);
 
   const vendorName = currentInvoice?.invoice?.vendor_name || 'Document Detail';
   const invoiceNum = currentInvoice?.invoice?.invoice_number || 'UNKNOWN';
@@ -277,7 +324,7 @@ export function App() {
   };
 
   return (
-    <div className="app-shell" id="app">
+    <div className={`app-shell ${isWindowDragOver ? 'window-drag-active' : ''}`} id="app">
       {/* Unified Executive Top Navigation Bar */}
       <TopNav
         kpis={kpis}
@@ -285,9 +332,15 @@ export function App() {
         visibleIds={visibleIds}
         theme={theme}
         onToggleTheme={toggleTheme}
-        onUploadFile={handleUploadFile}
-        isUploading={isUploading}
-        uploadFileName={uploadFileName}
+        bulkState={bulkState}
+        onUploadFiles={(files) => {
+          void startBulkUpload(files);
+        }}
+        onCancelUpload={cancelBulkUpload}
+        onRetryFailed={() => {
+          void retryFailedUploads();
+        }}
+        onResetUpload={resetBulkUpload}
         showToast={showToast}
       />
 
@@ -301,11 +354,8 @@ export function App() {
           isLoading={isLoadingQueue}
           filter={filter}
           onFilterChange={(f) => setFilter(f)}
-          onDropFile={handleUploadFile}
-          isUploading={isUploading}
-          uploadFileName={uploadFileName}
-          uploadError={uploadError}
-          onDismissError={() => setUploadError(null)}
+          bulkState={bulkState}
+          recentlyFinishedIds={recentlyFinishedIds}
           onFilteredIdsChange={setFilteredIds}
           onVisibleIdsChange={setVisibleIds}
           targetDocToShow={targetDocToShow}

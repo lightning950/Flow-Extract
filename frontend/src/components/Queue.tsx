@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import type { InvoiceSummaryItem, FilterState, InvoiceDetailResponse } from '../types';
+import type { BulkUploadState } from '../utils/uploadQueue';
 import { DEFAULT_FILTER_STATE } from '../types';
 import { formatMoney, parseInvoiceTimestamp, formatDisplayDate, getMonthGroupHeader } from '../utils/format';
 import { FilterPopover } from './FilterPopover';
@@ -63,11 +64,8 @@ interface QueueProps {
   isLoading: boolean;
   filter: string;
   onFilterChange: (f: string) => void;
-  onDropFile?: (file: File) => void;
-  isUploading?: boolean;
-  uploadFileName?: string;
-  uploadError?: string | null;
-  onDismissError?: () => void;
+  bulkState: BulkUploadState;
+  recentlyFinishedIds: Set<string>;
   onFilteredIdsChange?: (ids: Set<string>) => void;
   onVisibleIdsChange?: (ids: string[]) => void;
   targetDocToShow?: InvoiceDetailResponse | null;
@@ -81,11 +79,8 @@ export const Queue: React.FC<QueueProps> = ({
   isLoading,
   filter,
   onFilterChange,
-  onDropFile,
-  isUploading,
-  uploadFileName,
-  uploadError,
-  onDismissError,
+  bulkState,
+  recentlyFinishedIds,
   onFilteredIdsChange,
   onVisibleIdsChange,
   targetDocToShow,
@@ -100,10 +95,11 @@ export const Queue: React.FC<QueueProps> = ({
   const [activeFilters, setActiveFilters] = useState<FilterState>(() => {
     return loadQueuePreferences().activeFilters;
   });
-  const [isDragOver, setIsDragOver] = useState(false);
   const [isFilterOpen, setIsFilterOpen] = useState(false);
   const [focusField, setFocusField] = useState<string | null>(null);
   const [isFiltering, setIsFiltering] = useState(false);
+  const frozenOrderRef = useRef<Map<string, number> | null>(null);
+  const prevSortDuringImportRef = useRef<SortOption | null>(userSortBy);
 
   // Compute effective sort: user choice if specified, otherwise tab-specific default
   const effectiveSort: SortOption = userSortBy ?? getTabDefaultSort(filter);
@@ -191,26 +187,6 @@ export const Queue: React.FC<QueueProps> = ({
     }, 180);
   };
 
-  const handleDragOver = (e: React.DragEvent) => {
-    e.preventDefault();
-    setIsDragOver(true);
-  };
-
-  const handleDragLeave = (e: React.DragEvent) => {
-    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-      setIsDragOver(false);
-    }
-  };
-
-  const handleDrop = (e: React.DragEvent) => {
-    e.preventDefault();
-    setIsDragOver(false);
-    const file = e.dataTransfer.files?.[0];
-    if (file && onDropFile) {
-      onDropFile(file);
-    }
-  };
-
   const filtered = useMemo(() => {
     return filterInvoices(
       invoices,
@@ -227,8 +203,10 @@ export const Queue: React.FC<QueueProps> = ({
     }
   }, [filtered, onFilteredIdsChange]);
 
+  const isImportRunning = bulkState.status === 'running';
+
   const removalSuggestions = useMemo(() => {
-    if (filtered.length > 0 || isUploading) return [];
+    if (filtered.length > 0 || isImportRunning) return [];
     return getRemovalSuggestions(
       invoices,
       filter,
@@ -236,7 +214,7 @@ export const Queue: React.FC<QueueProps> = ({
       search,
       activeFilters.dateBasis
     );
-  }, [invoices, filter, activeFiltersMap, search, activeFilters.dateBasis, filtered.length, isUploading]);
+  }, [invoices, filter, activeFiltersMap, search, activeFilters.dateBasis, filtered.length, isImportRunning]);
 
   const handleApplySuggestion = (s: RemovalSuggestion) => {
     setIsFiltering(true);
@@ -315,7 +293,7 @@ export const Queue: React.FC<QueueProps> = ({
   }, [targetDocToShow, onTargetDocHandled, search]);
 
   const sorted = useMemo(() => {
-    return [...filtered].sort((a, b) => {
+    const comparator = (a: InvoiceSummaryItem, b: InvoiceSummaryItem) => {
       if (effectiveSort === 'CONFIDENCE_ASC') {
         const lowA = a.low_confidence_count ?? 0;
         const lowB = b.low_confidence_count ?? 0;
@@ -397,8 +375,40 @@ export const Queue: React.FC<QueueProps> = ({
         return a.id.localeCompare(b.id);
       }
       return a.id.localeCompare(b.id);
-    });
-  }, [filtered, effectiveSort]);
+    };
+
+    const userChangedSort = prevSortDuringImportRef.current !== userSortBy;
+    prevSortDuringImportRef.current = userSortBy;
+
+    if (!isImportRunning || userChangedSort) {
+      const nextSorted = [...filtered].sort(comparator);
+      if (isImportRunning) {
+        frozenOrderRef.current = new Map(nextSorted.map((item, idx) => [item.id, idx]));
+      } else {
+        frozenOrderRef.current = null;
+      }
+      return nextSorted;
+    }
+
+    if (!frozenOrderRef.current) {
+      const initialSorted = [...filtered].sort(comparator);
+      frozenOrderRef.current = new Map(initialSorted.map((item, idx) => [item.id, idx]));
+      return initialSorted;
+    }
+
+    const orderMap = frozenOrderRef.current;
+    const existing: InvoiceSummaryItem[] = [];
+    const newlyArrived: InvoiceSummaryItem[] = [];
+    for (const item of filtered) {
+      if (orderMap.has(item.id)) {
+        existing.push(item);
+      } else {
+        newlyArrived.push(item);
+      }
+    }
+    existing.sort((a, b) => (orderMap.get(a.id) ?? 0) - (orderMap.get(b.id) ?? 0));
+    return [...newlyArrived, ...existing];
+  }, [filtered, effectiveSort, isImportRunning, userSortBy]);
 
   useEffect(() => {
     if (onVisibleIdsChange) {
@@ -408,7 +418,7 @@ export const Queue: React.FC<QueueProps> = ({
 
   // Group by month ONLY when sorted by date (newest or oldest)
   const monthGroups = useMemo(() => {
-    if (effectiveSort !== 'DATE_DESC' && effectiveSort !== 'DATE_ASC') {
+    if (isImportRunning || (effectiveSort !== 'DATE_DESC' && effectiveSort !== 'DATE_ASC')) {
       return null;
     }
     const groups: { header: string; items: InvoiceSummaryItem[] }[] = [];
@@ -439,11 +449,8 @@ export const Queue: React.FC<QueueProps> = ({
 
   return (
     <section
-      className={`inbox ${isDragOver ? 'drag-active' : ''}`}
+      className="inbox"
       aria-label="Invoice Queue"
-      onDragOver={handleDragOver}
-      onDragLeave={handleDragLeave}
-      onDrop={handleDrop}
     >
       <header className="inbox-head">
         {/* Clean Queue Header */}
@@ -559,37 +566,6 @@ export const Queue: React.FC<QueueProps> = ({
         </div>
       </header>
 
-      {/* Upload Error Banner */}
-      {uploadError && (
-        <div className="upload-error-banner">
-          <div className="upload-error-info">
-            <strong>Import Failed</strong>
-            <span>{uploadError}</span>
-          </div>
-          {onDismissError && (
-            <button
-              type="button"
-              className="icon-btn-sm"
-              onClick={onDismissError}
-              aria-label="Dismiss error"
-            >
-              ✕
-            </button>
-          )}
-        </div>
-      )}
-
-      {/* Drag Over Notice */}
-      {isDragOver && (
-        <div className="dropzone-notice">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-            <path d="M12 4v12m-4-4l4-4 4 4" strokeLinecap="round" strokeLinejoin="round" />
-            <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" strokeLinecap="round" />
-          </svg>
-          <span>Drop file to import & extract</span>
-        </div>
-      )}
-
       {/* Queue Filter & Sort Sub-bar */}
       <div className="inbox-subbar" aria-label="Queue sorting controls">
         <span className="inbox-subbar-count" aria-live="polite">
@@ -667,25 +643,47 @@ export const Queue: React.FC<QueueProps> = ({
         role="listbox"
         aria-label="Document list"
       >
-        {/* Real-time Optimistic Ingestion Row */}
-        {isUploading && (
-          <li className="row row-uploading" aria-disabled="true">
+        {/* Pinned Processing Strip (max 2 active rows + N waiting + failed rows) */}
+        {bulkState.activeFiles.slice(0, 2).map((item) => (
+          <li key={item.id} className="row row-uploading" aria-disabled="true">
             <span className="row-dot pulsing" aria-hidden="true" />
-            <span className="row-vendor" title={uploadFileName || 'Extracting document...'}>
-              {uploadFileName || 'Extracting document...'}
+            <span className="row-vendor" title={item.fileName}>
+              {item.fileName}
             </span>
             <span className="row-amt">Auditing...</span>
-            <span className="row-ref">Processing</span>
+            <span className="row-ref">
+              {item.status === 'waiting-to-retry' ? 'Waiting to retry...' : 'Processing'}
+            </span>
             <span className="row-date">Just now</span>
           </li>
+        ))}
+        {bulkState.waitingCount > 0 && (
+          <li className="queue-waiting-line" aria-hidden="true">
+            <span className="num">{bulkState.waitingCount}</span> waiting
+          </li>
         )}
+        {bulkState.items
+          .filter((item) => item.status === 'failed')
+          .map((item) => (
+            <li key={item.id} className="row row-upload-failed">
+              <span className="row-dot rejected" title="Import failed" aria-label="Import failed" />
+              <span className="row-vendor" title={item.fileName}>
+                {item.fileName}
+              </span>
+              <span className="row-amt" style={{ color: 'var(--err-fg)' }}>Failed</span>
+              <span className="row-ref" title={item.reason || 'Could not read this file'}>
+                {item.reason || 'Could not read this file'}
+              </span>
+              <span className="row-date">Just now</span>
+            </li>
+          ))}
 
         {isLoading && invoices.length === 0 ? (
           <li className="empty">
             <strong>Loading documents...</strong>
             Fetching records from pipeline.
           </li>
-        ) : sorted.length === 0 && !isUploading ? (
+        ) : sorted.length === 0 && bulkState.activeFiles.length === 0 && bulkState.failed === 0 ? (
           <li className="empty-state-card" aria-live="polite">
             <h3 className="empty-state-title">No invoices match</h3>
             {removalSuggestions.length === 1 ? (
@@ -761,7 +759,7 @@ export const Queue: React.FC<QueueProps> = ({
                   <li
                     key={inv.id}
                     data-id={inv.id}
-                    className={`row ${showUnderlineMatch ? 'has-match-feedback' : ''}`}
+                    className={`row ${showUnderlineMatch ? 'has-match-feedback' : ''} ${recentlyFinishedIds.has(inv.id) ? 'row-just-finished' : ''}`}
                     role="option"
                     tabIndex={0}
                     aria-selected={isSelected}
