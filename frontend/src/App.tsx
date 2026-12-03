@@ -28,6 +28,7 @@ export function App() {
   const [recentlyFinishedIds, setRecentlyFinishedIds] = useState<Set<string>>(new Set());
   const [isWindowDragOver, setIsWindowDragOver] = useState(false);
   const dragDepthRef = useRef(0);
+  const firstVisitFileInputRef = useRef<HTMLInputElement>(null);
   const [showDuplicateConfirm, setShowDuplicateConfirm] = useState(false);
   const [showRejectDialog, setShowRejectDialog] = useState(false);
   const [rejectionReason, setRejectionReason] = useState('');
@@ -362,10 +363,61 @@ export function App() {
           onTargetDocHandled={() => setTargetDocToShow(null)}
         />
 
-        {/* Column 2: Document & Extracted Data Detail */}
+        {/* Column 2: Document & Extracted Data Detail (or First-Visit Empty State) */}
         <section className="detail" aria-label="Document">
-        {/* Detail Header */}
-        <header className="detail-head">
+          {isLoadingQueue && invoices.length === 0 ? (
+            <div className="first-visit-wrap" aria-hidden="true" />
+          ) : invoices.length === 0 && bulkState.status !== 'running' && bulkState.failed === 0 ? (
+            <div className="first-visit-wrap">
+              <div className="first-visit-card">
+                <h1 className="first-visit-title">Import your first invoices</h1>
+                <p className="first-visit-body">
+                  Drop PDFs or photos of invoices here. FlowExtract reads each one, checks the tax and totals, and puts anything doubtful in Review.
+                </p>
+
+                <div className={`first-visit-dropzone ${isWindowDragOver ? 'drag-active' : ''}`}>
+                  <span className="first-visit-drop-label">Drop files here</span>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => firstVisitFileInputRef.current?.click()}
+                  >
+                    Choose files
+                  </button>
+                  <span className="first-visit-hint">PDF, PNG or JPG. Up to 50 at a time.</span>
+                  <input
+                    ref={firstVisitFileInputRef}
+                    type="file"
+                    multiple
+                    accept=".pdf,.png,.jpg,.jpeg,.webp,.eml"
+                    onChange={(e) => {
+                      const files = e.target.files ? Array.from(e.target.files) : [];
+                      if (files.length > 0) {
+                        void startBulkUpload(files);
+                      }
+                      e.target.value = '';
+                    }}
+                    style={{ display: 'none' }}
+                  />
+                </div>
+
+                <ol className="first-visit-steps">
+                  <li><span className="num">1</span> Import</li>
+                  <li><span className="num">2</span> Check what is flagged</li>
+                  <li><span className="num">3</span> Export to Excel</li>
+                </ol>
+              </div>
+            </div>
+          ) : invoices.length === 0 ? (
+            <div className="first-visit-wrap first-visit-leaving">
+              <span style={{ color: 'var(--text-3)', fontSize: 'var(--fs-sm)' }}>
+                Importing your invoices...
+              </span>
+            </div>
+          ) : (
+            <>
+              {/* Detail Header */}
+              <header className="detail-head">
           <div className="crumbs">
             <nav aria-label="Breadcrumb" className="breadcrumb">
               <a
@@ -533,6 +585,8 @@ export function App() {
             onSelectInvoice={(id) => setSelectedId(id)}
           />
         </div>
+            </>
+          )}
       </section>
       </div>
 

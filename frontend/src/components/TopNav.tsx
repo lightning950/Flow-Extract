@@ -215,13 +215,17 @@ export const TopNav: React.FC<TopNavProps> = ({
           </div>
         </div>
 
-        <div className="nav-divider" aria-hidden="true" />
+        {totalInvoices > 0 && (
+          <>
+            <div className="nav-divider" aria-hidden="true" />
 
-        <div className="nav-stat-pill" title={`${isFiltered ? `${visibleCount} of ${totalInvoices}` : totalInvoices} documents processed`}>
-          <span className="stat-dot ok" aria-hidden="true" />
-          <span><b>{stpRate.toFixed(1)}%</b> STP Verified</span>
-          <span className="stat-count">({isFiltered ? `${visibleCount} of ${totalInvoices}` : totalInvoices} docs)</span>
-        </div>
+            <div className="nav-stat-pill" title={`${isFiltered ? `${visibleCount} of ${totalInvoices}` : totalInvoices} documents processed`}>
+              <span className="stat-dot ok" aria-hidden="true" />
+              <span><b>{stpRate.toFixed(1)}%</b> STP Verified</span>
+              <span className="stat-count">({isFiltered ? `${visibleCount} of ${totalInvoices}` : totalInvoices} docs)</span>
+            </div>
+          </>
+        )}
       </div>
 
       {/* Right: Actions, Theme, and Reviewer Profile */}

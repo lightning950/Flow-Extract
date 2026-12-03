@@ -683,6 +683,10 @@ export const Queue: React.FC<QueueProps> = ({
             <strong>Loading documents...</strong>
             Fetching records from pipeline.
           </li>
+        ) : invoices.length === 0 && bulkState.activeFiles.length === 0 && bulkState.failed === 0 ? (
+          <li className="empty" aria-live="polite">
+            Imported invoices will show up here.
+          </li>
         ) : sorted.length === 0 && bulkState.activeFiles.length === 0 && bulkState.failed === 0 ? (
           <li className="empty-state-card" aria-live="polite">
             <h3 className="empty-state-title">No invoices match</h3>
@@ -855,7 +859,7 @@ export const Queue: React.FC<QueueProps> = ({
               <li
                 key={inv.id}
                 data-id={inv.id}
-                className={`row ${showUnderlineMatch ? 'has-match-feedback' : ''}`}
+                className={`row ${showUnderlineMatch ? 'has-match-feedback' : ''} ${recentlyFinishedIds.has(inv.id) ? 'row-just-finished' : ''}`}
                 role="option"
                 tabIndex={0}
                 aria-selected={isSelected}
