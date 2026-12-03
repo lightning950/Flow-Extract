@@ -13,6 +13,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import re
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,13 +24,13 @@ from typing import Any, Optional
 import pymupdf as fitz
 from fastapi import FastAPI, File, HTTPException, Query, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 from api.explainers import humanize_confidence_warning, humanize_issue
 from audit_log import append_event, get_events
 from review_policy import GATING_CONFIDENCE_FIELDS, compute_needs_review
-from extract import ExtractionResult, Invoice, extract_invoice
+from extract import ExtractionResult, Invoice, RateLimitError, extract_invoice
 from ingest import ingest_file, parse_eml_text
 from validate import validate_invoice, validate_invoice_detailed, compute_gst_check
 from ui_logic import (
@@ -289,14 +292,83 @@ def get_invoice_detail(invoice_id: str):
     }
 
 
+# Single-process concurrency guards for bulk uploads (for multi-worker deployments, use a file lock or external store)
+_upload_lock = threading.Lock()
+_reserved_stems: set[str] = set()
+_reserved_doc_nums: set[int] = set()
+_MAX_CONCURRENT_EXTRACTIONS = max(1, int(os.environ.get("MAX_CONCURRENT_EXTRACTIONS", "2")))
+_gemini_semaphore = threading.BoundedSemaphore(value=_MAX_CONCURRENT_EXTRACTIONS)
+
+
+def _max_existing_doc_num() -> int:
+    """Scan OUTPUT_DIR for the highest DOC-XXXX numeric suffix on disk."""
+    max_num = 0
+    if not OUTPUT_DIR.exists():
+        return 0
+    for p in OUTPUT_DIR.glob("*.json"):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            doc_id = str(data.get("document_id") or "")
+            m = re.match(r"^DOC-(\d+)$", doc_id)
+            if m:
+                max_num = max(max_num, int(m.group(1)))
+        except Exception:
+            continue
+    return max_num
+
+
+def _reserve_upload_slot(base_stem: str, ext: str) -> tuple[str, Path, str, int]:
+    """
+    Atomically reserve a unique file stem and DOC-XXXX ID under _upload_lock.
+    Prevents filename or DOC-XXXX collisions across concurrent uploads.
+    """
+    with _upload_lock:
+        SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+        target_stem = base_stem
+        target_sample_path = SAMPLES_DIR / f"{target_stem}{ext}"
+        counter = 1
+        while (
+            target_stem in _reserved_stems
+            or target_sample_path.exists()
+            or (OUTPUT_DIR / f"{target_stem}.json").exists()
+        ):
+            target_stem = f"{base_stem}_{counter}"
+            target_sample_path = SAMPLES_DIR / f"{target_stem}{ext}"
+            counter += 1
+
+        _reserved_stems.add(target_stem)
+
+        max_disk = _max_existing_doc_num()
+        max_reserved = max(_reserved_doc_nums) if _reserved_doc_nums else 0
+        next_num = max(max_disk, max_reserved) + 1
+        _reserved_doc_nums.add(next_num)
+        doc_id = f"DOC-{next_num:04d}"
+
+        return target_stem, target_sample_path, doc_id, next_num
+
+
+def _release_upload_slot(target_stem: str, doc_num: int) -> None:
+    """Release in-memory reservations once a file is persisted or aborted."""
+    with _upload_lock:
+        _reserved_stems.discard(target_stem)
+        _reserved_doc_nums.discard(doc_num)
+
+
 @app.post("/api/invoices/upload")
-async def upload_invoice(file: UploadFile = File(...)):
+def upload_invoice(file: UploadFile = File(...)):
     """
     Accepts an uploaded invoice file (.pdf, .png, .jpg, .jpeg, .webp, .eml),
-    saves to samples/, runs ingestion & Gemini LLM extraction, applies
-    deterministic statutory validation, persists the output record,
-    and returns the freshly audited invoice data.
+    saves to samples/, runs ingestion & Gemini LLM extraction (bounded by semaphore),
+    applies atomic deterministic validation & duplicate detection, persists the
+    output record, and returns the freshly audited invoice data.
     """
+    target_stem: Optional[str] = None
+    target_sample_path: Optional[Path] = None
+    doc_num: Optional[int] = None
+    persisted = False
+
     try:
         if not file.filename:
             raise HTTPException(status_code=400, detail="File name is missing")
@@ -307,92 +379,96 @@ async def upload_invoice(file: UploadFile = File(...)):
         if ext not in allowed_exts:
             raise HTTPException(
                 status_code=400,
-                detail=f"Unsupported format '{ext}'. Allowed formats: {', '.join(allowed_exts)}",
+                detail=f"Unsupported file type '{ext}'. Allowed: PDF, PNG, JPG, WEBP, EML.",
             )
 
-        SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
-        base_stem = Path(filename).stem
-        ext = Path(filename).suffix.lower()
-
-        # If a document with this filename already exists, allocate a distinct copy stem (e.g. name_1)
-        # so both original and re-uploaded invoices coexist concurrently in the queue for duplicate detection
-        target_stem = base_stem
-        target_sample_path = SAMPLES_DIR / f"{target_stem}{ext}"
-        counter = 1
-        while target_sample_path.exists() or (OUTPUT_DIR / f"{target_stem}.json").exists():
-            target_stem = f"{base_stem}_{counter}"
-            target_sample_path = SAMPLES_DIR / f"{target_stem}{ext}"
-            counter += 1
-
-        # Save file contents to samples/
-        contents = await file.read()
+        contents = file.file.read()
         if not contents:
             raise HTTPException(status_code=400, detail="Uploaded file is empty (0 bytes).")
+
+        base_stem = Path(filename).stem
+        target_stem, target_sample_path, doc_id, doc_num = _reserve_upload_slot(base_stem, ext)
         target_sample_path.write_bytes(contents)
 
         # 1. Ingest file into normalized format
         try:
             ingested = ingest_file(target_sample_path)
         except Exception as e:
-            print(f"[Upload Error] Ingest failed: {e}")
-            raise HTTPException(status_code=500, detail=f"Failed to ingest file '{filename}': {e}")
+            print(f"[Upload Error] Ingest failed for {filename}: {e}")
+            raise HTTPException(status_code=422, detail=f"Could not read this file: {e}")
 
-        # 2. Extract structured fields with Gemini
+        # 2. Extract structured fields with Gemini (bounded by semaphore)
         try:
-            extraction_result = extract_invoice(ingested)
+            with _gemini_semaphore:
+                extraction_result = extract_invoice(ingested)
             if not extraction_result:
-                raise HTTPException(status_code=500, detail="LLM extraction failed to produce valid structure")
+                raise HTTPException(
+                    status_code=422,
+                    detail="Could not read structured invoice fields from this file.",
+                )
+        except HTTPException:
+            raise
+        except RateLimitError:
+            return JSONResponse(
+                status_code=429,
+                content={"error": "rate_limited", "retry_after": 15},
+                headers={"Retry-After": "15"},
+            )
         except Exception as e:
-            print(f"[Upload Error] Extraction failed: {e}")
+            if "429" in str(e) or "resource_exhausted" in str(e).lower():
+                return JSONResponse(
+                    status_code=429,
+                    content={"error": "rate_limited", "retry_after": 15},
+                    headers={"Retry-After": "15"},
+                )
+            print(f"[Upload Error] Extraction failed for {filename}: {e}")
             raise HTTPException(status_code=500, detail=f"Extraction failed: {e}")
 
-        # 3. Apply deterministic statutory validation
+        # 3. Atomic duplicate check, validation, and persistence under _upload_lock
         try:
-            existing_count = len(list(OUTPUT_DIR.glob("*.json"))) if OUTPUT_DIR.exists() else 0
-            if not getattr(extraction_result, "document_id", None):
-                extraction_result.document_id = f"DOC-{existing_count + 1:04d}"
-            existing_index = _get_existing_invoices_index(exclude_id=target_sample_path.stem)
-            issues, rule_results = validate_invoice_detailed(
-                extraction_result.invoice,
-                existing_invoices=existing_index,
-                current_id=target_sample_path.stem,
-                current_mtime=time.time(),
-            )
-            extraction_result.validation_issues = issues
-            extraction_result.human_reviewed = False
-            extraction_result.needs_review = compute_needs_review(
-                extraction_result.validation_issues,
-                extraction_result.field_confidences,
-                extraction_result.human_reviewed,
-                invoice=extraction_result.invoice,
-            )
-            if not extraction_result.imported_at:
-                extraction_result.imported_at = datetime.now(timezone.utc).isoformat()
+            with _upload_lock:
+                extraction_result.document_id = doc_id
+                existing_index = _get_existing_invoices_index(exclude_id=target_stem)
+                issues, rule_results = validate_invoice_detailed(
+                    extraction_result.invoice,
+                    existing_invoices=existing_index,
+                    current_id=target_stem,
+                    current_mtime=time.time(),
+                )
+                extraction_result.validation_issues = issues
+                extraction_result.human_reviewed = False
+                extraction_result.needs_review = compute_needs_review(
+                    extraction_result.validation_issues,
+                    extraction_result.field_confidences,
+                    extraction_result.human_reviewed,
+                    invoice=extraction_result.invoice,
+                )
+                if not extraction_result.imported_at:
+                    extraction_result.imported_at = datetime.now(timezone.utc).isoformat()
 
-            # 4. Save to output/
-            OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-            json_path = OUTPUT_DIR / f"{target_sample_path.stem}.json"
-            json_path.write_text(extraction_result.model_dump_json(indent=2), encoding="utf-8")
+                OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+                json_path = OUTPUT_DIR / f"{target_stem}.json"
+                json_path.write_text(extraction_result.model_dump_json(indent=2), encoding="utf-8")
+                persisted = True
 
-            # 5. Record immutable audit events
+            # 4. Record immutable audit events
             try:
-                target_id = target_sample_path.stem
                 append_event(
-                    target_id,
+                    target_stem,
                     "received",
                     actor="system",
                     payload={"source_file": filename},
                     ts=extraction_result.imported_at,
                 )
                 append_event(
-                    target_id,
+                    target_stem,
                     "extracted",
                     actor="system",
                     payload={"model_used": extraction_result.model_used},
                     ts=extraction_result.imported_at,
                 )
                 append_event(
-                    target_id,
+                    target_stem,
                     "validated",
                     actor="system",
                     payload={"rules": rule_results, "issues_count": len(issues)},
@@ -401,8 +477,9 @@ async def upload_invoice(file: UploadFile = File(...)):
             except Exception as audit_err:
                 print(f"[Upload Warning] Audit event logging failed: {audit_err}")
 
-            # Return full detail matching get_invoice_detail
-            return get_invoice_detail(target_sample_path.stem)
+            return get_invoice_detail(target_stem)
+        except HTTPException:
+            raise
         except Exception as e:
             print(f"[Upload Error] Validation/Save failed: {e}")
             raise HTTPException(status_code=500, detail=f"Post-processing failed: {e}")
@@ -413,6 +490,14 @@ async def upload_invoice(file: UploadFile = File(...)):
         import traceback
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Server error: {e}")
+    finally:
+        if not persisted and target_sample_path is not None and target_sample_path.exists():
+            try:
+                target_sample_path.unlink()
+            except Exception:
+                pass
+        if target_stem is not None and doc_num is not None:
+            _release_upload_slot(target_stem, doc_num)
 
 
 class RejectRequest(BaseModel):

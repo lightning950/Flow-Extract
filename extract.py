@@ -327,6 +327,19 @@ def _is_model_unavailable(e: Exception) -> bool:
     """The model itself is gone or closed to us. Retrying it is pointless."""
     return getattr(e, "code", None) == 404 or "no longer available" in str(e).lower()
 
+class RateLimitError(RuntimeError):
+    """Raised when Gemini rate limits (HTTP 429 / RESOURCE_EXHAUSTED) exhaust all retries and models."""
+
+
+def _is_rate_limit(e: Exception | None) -> bool:
+    if e is None:
+        return False
+    if getattr(e, "code", None) == 429:
+        return True
+    text = str(e).lower()
+    return "429" in text or "resource_exhausted" in text or "rate limit" in text
+
+
 def call_gemini(content_parts: list) -> tuple[str, str]:
     """
     Try each model in MODEL_CHAIN in order. Returns (response_text, model_used).
@@ -360,6 +373,8 @@ def call_gemini(content_parts: list) -> tuple[str, str]:
 
                 raise  # permanent error: don't retry, don't fall back
 
+    if _is_rate_limit(last_error):
+        raise RateLimitError(f"Rate limit exhausted across all models: {last_error}") from last_error
     raise RuntimeError(f"All models in MODEL_CHAIN failed. Last error: {last_error}") from last_error
 
 def clean_json_response(raw_text: str) -> str:
