@@ -71,6 +71,11 @@ export const restoreInvoice = async (id: string): Promise<InvoiceDetailResponse>
   return data;
 };
 
+export const deleteInvoice = async (id: string): Promise<{ status: string; id: string }> => {
+  const { data } = await api.delete<{ status: string; id: string }>(`/invoices/${id}`);
+  return data;
+};
+
 export const getPreviewUrl = (id: string, page = 0): string => {
   return `/api/invoices/${id}/preview?page=${page}&t=${Date.now()}`;
 };

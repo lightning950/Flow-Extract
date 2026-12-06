@@ -211,7 +211,7 @@ kbd {
 /* Import button states & 2px progress hairline */
 .import-btn {
   position: relative;
-  min-width: 148px;
+  min-width: 164px;
   overflow: hidden;
   font-variant-numeric: tabular-nums;
 }

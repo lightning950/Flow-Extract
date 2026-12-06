@@ -166,6 +166,47 @@ class TestUploadConcurrency(unittest.TestCase):
         self.assertEqual(list(self.samples_dir.glob("*")), [])
         self.assertEqual(list(self.output_dir.glob("*.json")), [])
 
+    def test_delete_invoice_removes_files_and_clears_duplicate_flag(self):
+        from fastapi import HTTPException
+
+        def fake_extract_dup(ingested):
+            return ExtractionResult(
+                invoice=Invoice(
+                    vendor_name="Acme Corp",
+                    invoice_number="DEL-100",
+                    invoice_date=date(2026, 11, 1),
+                    currency="INR",
+                    subtotal=200.0,
+                    tax=0.0,
+                    total=200.0,
+                ),
+                model_used="mock-gemini",
+            )
+
+        with patch("server.extract_invoice", side_effect=fake_extract_dup):
+            r1 = server.upload_invoice(_make_upload_file("del_test.png", self.png_bytes))
+            r2 = server.upload_invoice(_make_upload_file("del_test.png", self.png_bytes))
+
+        id1, id2 = r1["id"], r2["id"]
+        self.assertTrue((self.output_dir / f"{id1}.json").exists())
+        self.assertTrue((self.audit_dir / f"{id1}.jsonl").exists())
+
+        # Delete the original invoice
+        res = server.delete_invoice(id1)
+        self.assertEqual(res, {"status": "deleted", "id": id1})
+        self.assertFalse((self.output_dir / f"{id1}.json").exists())
+        self.assertFalse((self.samples_dir / f"{id1}.png").exists())
+        self.assertFalse((self.audit_dir / f"{id1}.jsonl").exists())
+
+        # Surviving copy should no longer have a duplicate_invoice flag
+        surviving = json.loads((self.output_dir / f"{id2}.json").read_text(encoding="utf-8"))
+        self.assertFalse(any(i.get("check") == "duplicate_invoice" for i in surviving.get("validation_issues", [])))
+
+        # Deleting missing ID raises 404
+        with self.assertRaises(HTTPException) as ctx:
+            server.delete_invoice("nonexistent_id")
+        self.assertEqual(ctx.exception.status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

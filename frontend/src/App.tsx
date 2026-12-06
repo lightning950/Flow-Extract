@@ -7,6 +7,7 @@ import {
   saveInvoiceCorrection,
   rejectInvoice,
   restoreInvoice,
+  deleteInvoice,
 } from './api/client';
 import { useBulkUpload } from './hooks/useBulkUpload';
 import { TopNav } from './components/TopNav';
@@ -31,6 +32,8 @@ export function App() {
   const firstVisitFileInputRef = useRef<HTMLInputElement>(null);
   const [showDuplicateConfirm, setShowDuplicateConfirm] = useState(false);
   const [showRejectDialog, setShowRejectDialog] = useState(false);
+  const [showDeleteDialog, setShowDeleteDialog] = useState(false);
+  const [isDeleting, setIsDeleting] = useState(false);
   const [rejectionReason, setRejectionReason] = useState('');
   const [filteredIds, setFilteredIds] = useState<Set<string> | null>(null);
   const [visibleIds, setVisibleIds] = useState<string[] | null>(null);
@@ -180,6 +183,34 @@ export function App() {
     } catch (e) {
       console.error('Failed to restore invoice:', e);
       showToast('Failed to restore invoice');
+    }
+  };
+
+  const executeDelete = async () => {
+    if (!currentInvoice || isDeleting) return;
+    const deletedId = currentInvoice.id;
+    const nextId =
+      currentIndex >= 0 && currentIndex < effectiveIds.length - 1
+        ? effectiveIds[currentIndex + 1]
+        : currentIndex > 0
+        ? effectiveIds[currentIndex - 1]
+        : null;
+
+    setIsDeleting(true);
+    try {
+      await deleteInvoice(deletedId);
+      setShowDeleteDialog(false);
+      setSelectedId(nextId);
+      if (!nextId) {
+        setCurrentInvoice(null);
+      }
+      showToast('Invoice deleted');
+      await loadData();
+    } catch (e) {
+      console.error('Failed to delete invoice:', e);
+      showToast('Failed to delete invoice');
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -571,6 +602,27 @@ export function App() {
                   </button>
                 </>
               )}
+              {currentInvoice && (
+                <button
+                  className="icon-btn"
+                  type="button"
+                  id="delete-btn"
+                  aria-label="Delete invoice"
+                  title="Delete imported invoice"
+                  onClick={() => setShowDeleteDialog(true)}
+                  style={{ color: 'var(--text-3)' }}
+                >
+                  <svg viewBox="0 0 16 16" aria-hidden="true">
+                    <path
+                      d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.4"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </button>
+              )}
             </div>
           </div>
         </header>
@@ -702,6 +754,48 @@ export function App() {
                 onClick={executeRejection}
               >
                 Reject invoice
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Invoice Confirmation Modal */}
+      {showDeleteDialog && currentInvoice && (
+        <div
+          className="dialog-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-dialog-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !isDeleting) {
+              setShowDeleteDialog(false);
+            }
+          }}
+        >
+          <div className="dialog-card">
+            <h3 id="delete-dialog-title" className="dialog-title">Delete invoice</h3>
+            <p className="dialog-body">
+              Permanently remove <b>#{currentInvoice.invoice.invoice_number || currentInvoice.id}</b> from{' '}
+              <b>{currentInvoice.invoice.vendor_name || 'this vendor'}</b>? This deletes the extracted record, source file, and audit log.
+            </p>
+            <div className="dialog-actions">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setShowDeleteDialog(false)}
+                disabled={isDeleting}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                style={{ background: 'var(--err-fg)', borderColor: 'transparent', color: '#fff' }}
+                onClick={executeDelete}
+                disabled={isDeleting}
+              >
+                {isDeleting ? 'Deleting...' : 'Delete'}
               </button>
             </div>
           </div>

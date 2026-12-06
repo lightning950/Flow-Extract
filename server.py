@@ -28,7 +28,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 from api.explainers import humanize_confidence_warning, humanize_issue
-from audit_log import append_event, get_events
+from audit_log import _get_audit_dir, append_event, get_events
 from review_policy import GATING_CONFIDENCE_FIELDS, compute_needs_review
 from extract import ExtractionResult, Invoice, RateLimitError, extract_invoice
 from ingest import ingest_file, parse_eml_text
@@ -502,6 +502,58 @@ def upload_invoice(file: UploadFile = File(...)):
 
 class RejectRequest(BaseModel):
     reason: Optional[str] = None
+
+
+@app.delete("/api/invoices/{invoice_id}")
+def delete_invoice(invoice_id: str):
+    """
+    Permanently deletes an imported invoice's extracted JSON, source file, and audit log,
+    and re-evaluates remaining active documents so stale duplicate flags clear.
+    """
+    with _upload_lock:
+        json_path = OUTPUT_DIR / f"{invoice_id}.json"
+        if not json_path.exists():
+            raise HTTPException(status_code=404, detail="Invoice record not found")
+
+        json_path.unlink(missing_ok=True)
+        for ext in (".pdf", ".png", ".jpg", ".jpeg", ".webp", ".eml"):
+            candidate = SAMPLES_DIR / f"{invoice_id}{ext}"
+            if candidate.exists():
+                candidate.unlink(missing_ok=True)
+
+        audit_path = _get_audit_dir() / f"{invoice_id}.jsonl"
+        if audit_path.exists():
+            audit_path.unlink(missing_ok=True)
+
+    # Re-evaluate remaining invoices in case a duplicate warning pointed to the deleted doc
+    existing_index = _get_existing_invoices_index(exclude_id=invoice_id)
+    if OUTPUT_DIR.exists():
+        for other_path in OUTPUT_DIR.glob("*.json"):
+            try:
+                o_data = json.loads(other_path.read_text(encoding="utf-8"))
+                o_res = ExtractionResult(**o_data)
+                if o_res.rejected:
+                    continue
+                has_dup = any(getattr(i, "check", None) == "duplicate_invoice" for i in o_res.validation_issues)
+                if has_dup:
+                    fresh = validate_invoice(
+                        o_res.invoice,
+                        existing_invoices=existing_index,
+                        current_id=other_path.stem,
+                        current_mtime=other_path.stat().st_mtime if other_path.exists() else None,
+                    )
+                    o_res.validation_issues = fresh
+                    o_res.needs_review = compute_needs_review(
+                        fresh,
+                        o_res.field_confidences,
+                        o_res.human_reviewed,
+                        invoice=o_res.invoice,
+                    )
+                    other_path.write_text(o_res.model_dump_json(indent=2), encoding="utf-8")
+            except Exception:
+                pass
+
+    return {"status": "deleted", "id": invoice_id}
 
 
 @app.post("/api/invoices/{invoice_id}/reject")
