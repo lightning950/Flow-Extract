@@ -7,6 +7,8 @@ import {
   getAuditActorLabel,
 } from '../utils/activityTimeline';
 import { saveInvoiceCorrection, fetchInvoiceEvents, addInvoiceNote } from '../api/client';
+import { AskPanel } from './AskPanel';
+import type { RightPanelTab } from '../utils/askPanel';
 
 const CopyFilenameButton: React.FC<{ text: string }> = ({ text }) => {
   const [copied, setCopied] = useState(false);
@@ -42,18 +44,23 @@ const CopyFilenameButton: React.FC<{ text: string }> = ({ text }) => {
 
 interface AuditDrawerProps {
   invoice: InvoiceDetailResponse | null;
+  tab: RightPanelTab;
+  onTabChange: (tab: RightPanelTab) => void;
   onUpdated: (updated: InvoiceDetailResponse) => void;
   onSaveToast?: () => void;
   onSelectInvoice?: (id: string) => void;
+  onSelectDocId?: (docId: string) => void;
 }
 
 export const AuditDrawer: React.FC<AuditDrawerProps> = ({
   invoice,
+  tab,
+  onTabChange,
   onUpdated,
   onSaveToast,
   onSelectInvoice,
+  onSelectDocId,
 }) => {
-  const [tab, setTab] = useState<'review' | 'activity'>('review');
   const [formData, setFormData] = useState<Partial<InvoiceData>>({});
   const [initialData, setInitialData] = useState<Partial<InvoiceData>>({});
   const [confirmedFields, setConfirmedFields] = useState<Set<string>>(new Set());
@@ -149,9 +156,14 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
     };
   }, [invoice?.id]);
 
-  if (!invoice) {
+  if (!invoice && tab !== 'ask') {
     return (
       <aside className="panel" aria-label="Extracted data">
+        <div className="panel-tabs" role="tablist" aria-label="Panel">
+          <button role="tab" aria-selected={false} onClick={() => onTabChange('review')}>Review</button>
+          <button role="tab" aria-selected={false} onClick={() => onTabChange('activity')}>Activity</button>
+          <button role="tab" aria-selected={false} onClick={() => onTabChange('ask')}>Ask</button>
+        </div>
         <div style={{ flex: 1, display: 'grid', placeItems: 'center', color: 'var(--text-3)', fontSize: 'var(--fs-sm)' }}>
           No document selected.
         </div>
@@ -189,6 +201,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
   };
 
   const handleSave = async () => {
+    if (!invoice) return;
     setIsSaving(true);
     try {
       const payload: InvoiceData = {
@@ -237,7 +250,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
   const renderEventDetails = (ev: AuditEvent) => {
     const timeStr = formatDateTime(ev.ts);
     const relStr = formatRelativeTime(ev.ts);
-    const fileName = ev.payload.source_file || invoice.source_file || ev.invoice_id;
+    const fileName = ev.payload.source_file || invoice?.source_file || ev.invoice_id;
 
     switch (ev.type) {
       case 'received':
@@ -421,20 +434,33 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
         <button
           role="tab"
           aria-selected={tab === 'review'}
-          onClick={() => setTab('review')}
+          onClick={() => onTabChange('review')}
         >
           Review
         </button>
         <button
           role="tab"
           aria-selected={tab === 'activity'}
-          onClick={() => setTab('activity')}
+          onClick={() => onTabChange('activity')}
         >
           Activity
         </button>
+        <button
+          role="tab"
+          aria-selected={tab === 'ask'}
+          onClick={() => onTabChange('ask')}
+        >
+          Ask
+        </button>
       </div>
 
-      <div className="panel-scroll" id="panel">
+      {/* Ask tab stays mounted across tab switches and invoice changes so conversation & scroll persist */}
+      <AskPanel
+        isActive={tab === 'ask'}
+        onSelectDocId={(docId) => onSelectDocId?.(docId)}
+      />
+
+      <div className="panel-scroll" id="panel" hidden={tab === 'ask'}>
         {tab === 'activity' ? (
           /* Activity Timeline */
           <div style={{ display: 'grid', gap: 'var(--sp-6)' }}>
@@ -534,7 +560,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
               </div>
             </div>
           </div>
-        ) : (
+        ) : invoice ? (
           /* Review Tab */
           <>
             {/* 1. Mismatch / Attention Alerts */}
@@ -1100,7 +1126,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
               </div>
             </section>
           </>
-        )}
+        ) : null}
       </div>
     </aside>
   );

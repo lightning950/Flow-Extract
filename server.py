@@ -29,6 +29,8 @@ from pydantic import BaseModel
 
 from api.explainers import humanize_confidence_warning, humanize_issue
 from audit_log import _get_audit_dir, append_event, get_events
+import chat as invoice_chat
+import rag as invoice_rag
 from review_policy import GATING_CONFIDENCE_FIELDS, compute_needs_review
 from extract import ExtractionResult, Invoice, RateLimitError, extract_invoice
 from ingest import ingest_file, parse_eml_text
@@ -60,9 +62,57 @@ app.add_middleware(
 )
 
 
+_DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent / "output"
+_rag_lock = threading.Lock()
+
+
+def _rebuild_rag_index_safe() -> None:
+    """Rebuild the Chroma RAG index when operating on the live output directory."""
+    if OUTPUT_DIR != _DEFAULT_OUTPUT_DIR:
+        return
+    try:
+        with _rag_lock:
+            results = load_results()
+            if results:
+                invoice_rag.build_index_from_results(results)
+    except Exception as e:
+        print(f"[RAG Warning] Failed to rebuild index: {e}")
+
+
+@app.on_event("startup")
+def _ensure_rag_index_on_startup():
+    try:
+        if not invoice_rag.index_exists() and OUTPUT_DIR.exists() and any(OUTPUT_DIR.glob("*.json")):
+            _rebuild_rag_index_safe()
+    except Exception as e:
+        print(f"[RAG Warning] Startup index build skipped: {e}")
+
+
 @app.get("/api/health")
 def health_check():
     return {"status": "ok", "service": "FlowExtract API"}
+
+
+class ChatRequest(BaseModel):
+    message: str
+    history: Optional[list[dict[str, str]]] = None
+
+
+@app.post("/api/chat")
+def chat_with_invoices(body: ChatRequest):
+    """Answer AP analysis questions using deterministic analytics tools and RAG retrieval."""
+    try:
+        return invoice_chat.ask_invoices(body.message, history=body.history)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RateLimitError:
+        return JSONResponse(
+            status_code=429,
+            content={"error": "rate_limited", "retry_after": 15, "detail": "Gemini rate limit reached. Please wait and retry."},
+            headers={"Retry-After": "15"},
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Chat failed: {e}")
 
 
 @app.get("/api/metrics")
@@ -477,6 +527,7 @@ def upload_invoice(file: UploadFile = File(...)):
             except Exception as audit_err:
                 print(f"[Upload Warning] Audit event logging failed: {audit_err}")
 
+            _rebuild_rag_index_safe()
             return get_invoice_detail(target_stem)
         except HTTPException:
             raise
@@ -553,6 +604,7 @@ def delete_invoice(invoice_id: str):
             except Exception:
                 pass
 
+    _rebuild_rag_index_safe()
     return {"status": "deleted", "id": invoice_id}
 
 
@@ -629,6 +681,7 @@ def reject_invoice(invoice_id: str, body: RejectRequest = RejectRequest()):
         except Exception:
             pass
 
+    _rebuild_rag_index_safe()
     return get_invoice_detail(invoice_id)
 
 
@@ -709,6 +762,7 @@ def restore_invoice(invoice_id: str):
         except Exception:
             pass
 
+    _rebuild_rag_index_safe()
     return get_invoice_detail(invoice_id)
 
 

@@ -60,7 +60,8 @@ def parse_invoice_date(raw_str: Optional[str], day_first: bool = DEFAULT_DATE_AS
     except Exception:
         return None
 
-client = genai.Client(api_key=os.environ["GOOGLE_API_KEY"])
+_api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or ""
+client = genai.Client(api_key=_api_key) if _api_key else None
 # Tried in order. If one is overloaded or retired, we move to the next.
 MODEL_CHAIN = [
     "gemini-3.5-flash-lite",
@@ -340,11 +341,16 @@ def _is_rate_limit(e: Exception | None) -> bool:
     return "429" in text or "resource_exhausted" in text or "rate limit" in text
 
 
-def call_gemini(content_parts: list) -> tuple[str, str]:
+def call_gemini(content_parts: list, config: dict | None = None) -> tuple[str, str]:
     """
     Try each model in MODEL_CHAIN in order. Returns (response_text, model_used).
     """
+    if client is None:
+        raise RuntimeError("Missing GOOGLE_API_KEY or GEMINI_API_KEY environment variable.")
     last_error = None
+    req_config = {"http_options": {"timeout": REQUEST_TIMEOUT_MS}}
+    if config:
+        req_config.update(config)
 
     for model_name in MODEL_CHAIN:
         for attempt in range(1, ATTEMPTS_PER_MODEL + 1):
@@ -352,7 +358,7 @@ def call_gemini(content_parts: list) -> tuple[str, str]:
                 response = client.models.generate_content(
                     model=model_name,
                     contents=content_parts,
-                    config={"http_options": {"timeout": REQUEST_TIMEOUT_MS}},
+                    config=req_config,
                 )
                 return response.text, model_name
 

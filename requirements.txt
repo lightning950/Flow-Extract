@@ -11,5 +11,10 @@ fastapi
 uvicorn
 pandas
 openpyxl
-openpyxl
+langchain-chroma
+langchain-huggingface
+langchain-text-splitters
+langchain-core
+chromadb
+sentence-transformers
 

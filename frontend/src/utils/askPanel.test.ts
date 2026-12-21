@@ -1,0 +1,103 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  TABLE_PREVIEW_LIMIT,
+  appendPendingChatTurn,
+  failPendingChatMessage,
+  getVisibleChatRows,
+  resolvePendingChatMessage,
+  shouldShowSourcesRow,
+  toggleAskTab,
+} from './askPanel.ts';
+import type { ChatMessage, ChatRow } from '../types/index.ts';
+
+function makeRows(count: number): ChatRow[] {
+  return Array.from({ length: count }, (_, i) => ({
+    document_id: `DOC-${String(i + 1).padStart(4, '0')}`,
+    invoice_id: String(i + 1),
+    vendor: `Vendor ${i + 1}`,
+    date: '2026-10-01',
+    total: 100 * (i + 1),
+    currency: 'INR',
+  }));
+}
+
+describe('askPanel helpers', () => {
+  it('toggleAskTab switches to ask from review/activity and back to review from ask', () => {
+    assert.equal(toggleAskTab('review'), 'ask');
+    assert.equal(toggleAskTab('activity'), 'ask');
+    assert.equal(toggleAskTab('ask'), 'review');
+  });
+
+  it('getVisibleChatRows limits to 5 rows initially and shows all when expanded', () => {
+    const rows = makeRows(8);
+    const collapsed = getVisibleChatRows(rows, false);
+    assert.equal(collapsed.visibleRows.length, TABLE_PREVIEW_LIMIT);
+    assert.equal(collapsed.totalCount, 8);
+    assert.equal(collapsed.hasMore, true);
+
+    const expanded = getVisibleChatRows(rows, true);
+    assert.equal(expanded.visibleRows.length, 8);
+    assert.equal(expanded.hasMore, false);
+  });
+
+  it('shouldShowSourcesRow hides sources when a table is rendered', () => {
+    assert.equal(
+      shouldShowSourcesRow({ sources: ['DOC-0001'], rows: makeRows(2) }),
+      false
+    );
+    assert.equal(
+      shouldShowSourcesRow({ sources: ['DOC-0001'], rows: [] }),
+      true
+    );
+    assert.equal(shouldShowSourcesRow({ sources: [], rows: [] }), false);
+  });
+
+  it('loader transitions working -> done and working -> error while preserving earlier done messages', () => {
+    let msgs: ChatMessage[] = [];
+
+    // First question starts as working
+    msgs = appendPendingChatTurn(msgs, 'Total spend?', 'u-1', 'a-1');
+    assert.equal(msgs.length, 2);
+    assert.equal(msgs[1].loaderStatus, 'working');
+
+    // First answer arrives -> done
+    msgs = resolvePendingChatMessage(msgs, 'a-1', {
+      answer: 'Total spend is INR 1,000.',
+      tool_calls: [{ name: 'get_spend_summary', args: {} }],
+      sources: ['DOC-0001'],
+      rows: [],
+    });
+    assert.equal(msgs[1].loaderStatus, 'done');
+    assert.equal(msgs[1].content, 'Total spend is INR 1,000.');
+
+    // Second question starts as working; earlier message stays done with same id
+    msgs = appendPendingChatTurn(msgs, 'Show GST mismatches', 'u-2', 'a-2');
+    assert.equal(msgs.length, 4);
+    assert.equal(msgs[1].id, 'a-1');
+    assert.equal(msgs[1].loaderStatus, 'done');
+    assert.equal(msgs[3].id, 'a-2');
+    assert.equal(msgs[3].loaderStatus, 'working');
+
+    // Second request fails -> error, first message still done
+    msgs = failPendingChatMessage(msgs, 'a-2', 'Request timed out');
+    assert.equal(msgs[1].loaderStatus, 'done');
+    assert.equal(msgs[3].loaderStatus, 'error');
+    assert.equal(msgs[3].error, true);
+    assert.equal(msgs[3].content, 'Request timed out');
+
+    // Third request hits tool-call cap (complete=false) -> error loader state + drops fallback rows
+    msgs = appendPendingChatTurn(msgs, 'Complex query', 'u-3', 'a-3');
+    msgs = resolvePendingChatMessage(msgs, 'a-3', {
+      answer: 'Partial summary of what was gathered.',
+      tool_calls: [{ name: 'get_tax_breakdown', args: {} }],
+      sources: ['DOC-0001'],
+      rows: makeRows(2),
+      complete: false,
+      total_ms: 12345,
+    });
+    assert.equal(msgs[5].loaderStatus, 'error');
+    assert.equal(msgs[5].complete, false);
+    assert.deepEqual(msgs[5].rows, []);
+  });
+});

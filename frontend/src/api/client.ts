@@ -1,5 +1,5 @@
 import axios from 'axios';
-import type { KPIs, InvoiceSummaryItem, InvoiceDetailResponse, InvoiceData, AuditEvent, FieldConfidence, ConfidenceNote } from '../types';
+import type { KPIs, InvoiceSummaryItem, InvoiceDetailResponse, InvoiceData, AuditEvent, FieldConfidence, ConfidenceNote, ChatResponse } from '../types';
 
 const api = axios.create({
   baseURL: '/api',
@@ -130,5 +130,17 @@ export const uploadInvoiceFile = async (file: File): Promise<InvoiceDetailRespon
   const { data } = await api.post<InvoiceDetailResponse>('/invoices/upload', formData, {
     timeout: 120000, // LLM extraction can take up to 30-45s
   });
+  return data;
+};
+
+export const askInvoices = async (
+  message: string,
+  history: Array<{ role: string; content: string }> = []
+): Promise<ChatResponse> => {
+  const { data } = await api.post<ChatResponse>(
+    '/chat',
+    { message, history },
+    { timeout: 60000 }
+  );
   return data;
 };

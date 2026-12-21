@@ -15,6 +15,7 @@ import { Queue } from './components/Queue';
 import { Viewer } from './components/Viewer';
 import { AuditDrawer } from './components/AuditDrawer';
 import { getInitials, getHue, formatDisplayDate } from './utils/format';
+import { toggleAskTab, type RightPanelTab } from './utils/askPanel';
 
 export function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>('dark');
@@ -34,6 +35,7 @@ export function App() {
   const [showRejectDialog, setShowRejectDialog] = useState(false);
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [rightTab, setRightTab] = useState<RightPanelTab>('review');
   const [rejectionReason, setRejectionReason] = useState('');
   const [filteredIds, setFilteredIds] = useState<Set<string> | null>(null);
   const [visibleIds, setVisibleIds] = useState<string[] | null>(null);
@@ -216,6 +218,12 @@ export function App() {
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        setRightTab((prev) => toggleAskTab(prev));
+        return;
+      }
+
       // Don't capture when typing in inputs/textareas
       const tag = (e.target as HTMLElement)?.tagName?.toLowerCase();
       if (tag === 'input' || tag === 'textarea') return;
@@ -240,6 +248,18 @@ export function App() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [handleNextDoc, handlePrevDoc, currentInvoice]);
+
+  const handleSelectDocId = useCallback(
+    (docId: string) => {
+      const match = invoices.find((inv) => inv.document_id === docId || inv.id === docId);
+      if (match) {
+        setSelectedId(match.id);
+      } else {
+        showToast(`Document ${docId} is not in the current list`);
+      }
+    },
+    [invoices]
+  );
 
   const handleInvoiceUpdated = (updated: InvoiceDetailResponse) => {
     setCurrentInvoice(updated);
@@ -373,10 +393,11 @@ export function App() {
           void retryFailedUploads();
         }}
         onResetUpload={resetBulkUpload}
+        onOpenChat={() => setRightTab((prev) => toggleAskTab(prev))}
         showToast={showToast}
       />
 
-      {/* Main 2-Column Application Workspace */}
+      {/* Main 3-Column Workspace (Queue | Viewer | Right Panel) */}
       <div className="app-main">
         {/* Column 1: Document Queue */}
         <Queue
@@ -560,9 +581,6 @@ export function App() {
                 </>
               ) : currentInvoice?.human_reviewed || !currentInvoice?.needs_review ? (
                 <>
-                  <span className="action-hint" id="action-hint">
-                    {currentInvoice?.human_reviewed ? 'Approved for payment' : 'Passed statutory checks'}
-                  </span>
                   <button
                     className="btn btn-secondary btn-sm"
                     type="button"
@@ -632,9 +650,12 @@ export function App() {
           <Viewer invoice={currentInvoice} isLoading={isLoadingDetail} />
           <AuditDrawer
             invoice={currentInvoice}
+            tab={rightTab}
+            onTabChange={setRightTab}
             onUpdated={handleInvoiceUpdated}
             onSaveToast={() => showToast('Changes saved')}
             onSelectInvoice={(id) => setSelectedId(id)}
+            onSelectDocId={handleSelectDocId}
           />
         </div>
             </>

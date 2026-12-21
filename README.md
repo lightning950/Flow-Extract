@@ -90,6 +90,42 @@ In the **Activity** tab, reviewers see the clean chain of custody—system inges
 
 ---
 
+## Ask your invoices
+
+A slide-over analysis assistant (`ChatDrawer.tsx`, `chat.py`, `analytics.py`, `rag.py`) that answers questions over your processed invoices without letting an LLM guess numbers.
+
+```mermaid
+flowchart LR
+    Q["User Question"] --> G["Gemini Tool Router<br/>chat.py"]
+    G -- "Totals, counts, taxes, exceptions" --> A["Deterministic Analytics<br/>analytics.py<br/>(excludes rejected & duplicates)"]
+    G -- "Wording, line items, HSN, terms" --> R["Vector Retrieval<br/>rag.py + Chroma<br/>(all-MiniLM-L6-v2)"]
+    A --> Ans["Grounded Answer + DOC-XXXX Links<br/>+ Collapsible Tool Trace"]
+    R --> Ans
+```
+
+### Design Decisions
+- **Tools vs. retrieval:** Numbers, sums, tax totals, and review/GST exceptions are always computed in Python (`get_spend_summary`, `get_tax_summary`, `list_exceptions`, `find_invoices`) reusing `filter_valid_results()` so results match `Totals_by_Currency`. Vector search (`search_invoice_text`) is reserved for document wording and line-item content.
+- **Local embedding model (`sentence-transformers/all-MiniLM-L6-v2`):** Runs locally with zero per-query API cost or latency spikes and is pre-downloaded in the Docker image so runtime works offline for embeddings.
+- **Chunking (`CHUNK_SIZE = 500`, `CHUNK_OVERLAP = 50`):** Tested on multi-section tax invoices where 500-character chunks keep product descriptions, HSN codes, and billing blocks together without diluting cosine similarity across a full-page dump; 50-character overlap prevents line-item splits at boundaries.
+- **Why Chroma:** Lightweight embedded vector store (`rag_index/`) with metadata filtering (`doc_id`, `invoice_id`), no external database server to run, and straightforward volume persistence in Docker.
+
+### Evaluation Results (`benchmark.py` & `eval_rag.py`)
+
+| Check | Result | Scope |
+| :--- | :--- | :--- |
+| **Extraction field completeness** (`benchmark.py`) | **11/11 (100.0%)** | `vendor_name`, `invoice_date`, `invoice_number`, `subtotal`, `tax`, `total`, `vendor_gstin`, `line_items` |
+| **Arithmetic reconciliation** (`abs(Diff) <= 0.01`) | **11/11 (100.0%)** | 11 extracted invoices in `output/` |
+| **RAG retrieval `hit@1`** (`eval_rag.py`) | **11/16 (68.8%)** | 16 queries built from real `samples/` |
+| **RAG retrieval `hit@3`** (`eval_rag.py`) | **16/16 (100.0%)** | 0 misses across top-3 chunks |
+| **Numeric tool routing** (`eval_rag.py`) | **5/5 (100.0%)** | All 5 numeric questions routed to analytics tools only |
+
+**Known failure cases:**
+- Semantic retrieval at `k=1` (`hit@1 = 68.8%`) can rank a similar-format Amazon tax invoice first when multiple invoices share identical boilerplate headers/addresses; `hit@3` recovers `100.0%`.
+- Scanned images/PDFs without an embedded text layer fall back to indexing extracted structured fields (`vendor`, `invoice_number`, `line_items`), so unextracted footer notes on image-only scans aren't searchable.
+- Ground-truth field accuracy (`--ground-truth`) is not measured here because no labeled ground-truth directory is included in the repository.
+
+---
+
 ## Project Structure
 
 ```text
@@ -165,6 +201,14 @@ Run extraction across all documents in `samples/`:
 ```bash
 python extract.py
 ```
+
+### 4. Docker (Optional)
+
+```bash
+GEMINI_API_KEY=your_api_key_here docker compose up --build
+```
+
+Mounts `./samples`, `./output`, `./audit`, and `./rag_index` as persistent volumes and pre-downloads `all-MiniLM-L6-v2` at build time.
 
 ---
 

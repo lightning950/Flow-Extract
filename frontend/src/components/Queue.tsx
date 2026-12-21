@@ -460,10 +460,8 @@ export const Queue: React.FC<QueueProps> = ({
             <span className="inbox-count-badge">{invoices.length}</span>
           </div>
 
-          {needsReviewCount > 0 ? (
+          {needsReviewCount > 0 && (
             <span className="badge warn plain">{needsReviewCount} review needed</span>
-          ) : (
-            <span className="badge ok plain">All passed</span>
           )}
         </div>
 
@@ -573,9 +571,9 @@ export const Queue: React.FC<QueueProps> = ({
             <span className="filtering-badge-indicator">
               <span className="pulse-mini" /> Updating...
             </span>
-          ) : (
-            `${sorted.length} ${sorted.length === 1 ? 'document' : 'documents'}${activeFilterCount > 0 ? ' in current filters' : ''}`
-          )}
+          ) : activeFilterCount > 0 || search.trim() ? (
+            `${sorted.length} ${sorted.length === 1 ? 'document' : 'documents'} in current filters`
+          ) : null}
         </span>
         <div className="inbox-sort-wrap">
           <label htmlFor="inbox-sort-select" className="inbox-sort-label">Sort:</label>

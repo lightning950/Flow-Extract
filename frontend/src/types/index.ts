@@ -167,6 +167,42 @@ export interface AuditEvent {
 export type DateBasis = 'invoice_date' | 'imported_at';
 export type DatePreset = 'all' | 'this_month' | 'last_month' | 'last_3_months' | 'custom';
 
+export interface ChatToolCall {
+  name: string;
+  args: Record<string, any>;
+}
+
+export interface ChatRow {
+  document_id: string;
+  invoice_id: string;
+  vendor: string;
+  date: string;
+  total: number | null;
+  currency: string;
+}
+
+export interface ChatResponse {
+  answer: string;
+  tool_calls: ChatToolCall[];
+  sources: string[];
+  rows?: ChatRow[];
+  complete?: boolean;
+  total_ms?: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  toolCalls?: ChatToolCall[];
+  sources?: string[];
+  rows?: ChatRow[];
+  error?: boolean;
+  complete?: boolean;
+  totalMs?: number;
+  loaderStatus?: 'working' | 'done' | 'error';
+}
+
 export interface FilterState {
   dateBasis: DateBasis;
   datePreset: DatePreset;

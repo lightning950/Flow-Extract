@@ -102,6 +102,30 @@ def load_results() -> list[tuple[Path | None, Path, ExtractionResult]]:
     return results
 
 
+def filter_valid_results(
+    results: list[tuple[Path | None, Path, ExtractionResult]],
+) -> list[tuple[Path | None, Path, ExtractionResult]]:
+    """
+    Exclude rejected invoices and duplicate (vendor + invoice_number) records,
+    matching the Totals_by_Currency and Spend_by_Category exclusion rules.
+    """
+    valid: list[tuple[Path | None, Path, ExtractionResult]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for src_path, json_path, res in results:
+        if getattr(res, "rejected", False):
+            continue
+        inv = res.invoice
+        vendor_clean = (inv.vendor_name or "").strip().lower()
+        inv_num_clean = (inv.invoice_number or "").strip().lower()
+        if vendor_clean and inv_num_clean:
+            key = (vendor_clean, inv_num_clean)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+        valid.append((src_path, json_path, res))
+    return valid
+
+
 def compute_kpis(results: list[tuple[Path | None, Path, ExtractionResult]]) -> dict[str, Any]:
     """Calculate executive metrics across all processed invoices."""
     total_docs = len(results)
