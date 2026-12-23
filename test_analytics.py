@@ -41,7 +41,7 @@ class TestAnalyticsAndRag(unittest.TestCase):
             return f"Billed to Shivraj Chirmure | {res.document_id}"
 
         with patch("analytics.load_results", return_value=fake_results), patch(
-            "analytics._extract_raw_text_for_result", side_effect=fake_raw
+            "rag.get_cached_raw_text", side_effect=lambda sp, jp, res: fake_raw(sp, res)
         ):
             out = analytics.find_text_exact("shivraj")
 
@@ -137,18 +137,84 @@ class TestAnalyticsAndRag(unittest.TestCase):
         with patch("analytics.load_results", return_value=fake_results):
             tb = analytics.get_tax_breakdown(vendor="Clicktech", gl_category="IT Hardware", group_by="document")
             self.assertEqual(tb["doc_ids"], ["DOC-0001"])
+            self.assertEqual(tb["summary"]["document_count"], 1)
+            self.assertEqual(tb["summary"]["total_cgst"], 50.0)
+            self.assertEqual(tb["summary"]["total_sgst"], 50.0)
+            self.assertEqual(tb["summary"]["tax_total"], 100.0)
             self.assertEqual(tb["documents"][0]["cgst"], 50.0)
             self.assertEqual(tb["documents"][0]["sgst"], 50.0)
             self.assertEqual(tb["documents"][0]["tax_total"], 100.0)
 
+            tb_excl = analytics.get_tax_breakdown(exclude_gl_category="IT Hardware")
+            self.assertEqual(tb_excl["doc_ids"], ["DOC-0002"])
+            self.assertEqual(tb_excl["summary"]["total_igst"], 90.0)
+
             lt = analytics.check_line_item_totals()
             self.assertEqual(lt["checked_count"], 2)
+            self.assertEqual(lt["mismatch_count"], 1)
             self.assertEqual(lt["doc_ids"], ["DOC-0002"])
             self.assertEqual(lt["discrepancies"][0]["diff"], -90.0)
 
+            r1.invoice.billing_address = "Pune, MH"
+            r2.invoice.billing_address = "Belgaum, KA"
             ba = analytics.get_spend_summary(group_by="billing_address")
-            self.assertEqual(ba["supported"], False)
-            self.assertEqual(ba["doc_ids"], [])
+            self.assertEqual([g["group"] for g in ba["groups"]], ["Pune, MH", "Belgaum, KA"])
+
+    def test_load_results_cache_invalidation(self):
+        import tempfile
+        import time
+        import ui_logic
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            p1 = tmp_dir / "1.json"
+            r1 = ExtractionResult(
+                document_id="DOC-0001",
+                invoice=Invoice(vendor_name="First Vendor", invoice_number="INV-1", total=100.0),
+            )
+            p1.write_text(r1.model_dump_json(indent=2), encoding="utf-8")
+
+            orig_out = ui_logic.OUTPUT_DIR
+            try:
+                ui_logic.OUTPUT_DIR = tmp_dir
+                ui_logic.invalidate_results_cache()
+
+                first = ui_logic.load_results()
+                self.assertEqual(len(first), 1)
+                self.assertEqual(first[0][2].invoice.vendor_name, "First Vendor")
+
+                # Cache hit returns identical object list
+                second = ui_logic.load_results()
+                self.assertEqual(second[0][2].invoice.vendor_name, "First Vendor")
+
+                # Modify file on disk (ensure mtime_ns changes) -> cache invalidates automatically
+                time.sleep(0.02)
+                r1.invoice.vendor_name = "Updated Vendor"
+                p1.write_text(r1.model_dump_json(indent=2), encoding="utf-8")
+                third = ui_logic.load_results()
+                self.assertEqual(third[0][2].invoice.vendor_name, "Updated Vendor")
+            finally:
+                ui_logic.OUTPUT_DIR = orig_out
+                ui_logic.invalidate_results_cache()
+
+    def test_structured_rows_include_tax_breakdown_and_line_item_totals(self):
+        import chat
+        from datetime import date
+
+        r1 = ExtractionResult(
+            document_id="DOC-0001",
+            invoice=Invoice(vendor_name="V1", invoice_number="INV-1", invoice_date=date(2026, 10, 1), total=100.0),
+        )
+        r2 = ExtractionResult(
+            document_id="DOC-0002",
+            invoice=Invoice(vendor_name="V2", invoice_number="INV-2", invoice_date=date(2026, 10, 2), total=200.0),
+        )
+        with patch("chat.load_results", return_value=[(None, Path("1.json"), r1), (None, Path("2.json"), r2)]):
+            rows = chat._build_structured_rows(
+                [{"name": "get_tax_breakdown", "args": {}}, {"name": "check_line_item_totals", "args": {}}],
+                [{"documents": [{"document_id": "DOC-0001"}]}, {"discrepancies": [{"document_id": "DOC-0002"}]}],
+            )
+        self.assertEqual([r["document_id"] for r in rows], ["DOC-0001", "DOC-0002"])
 
     def test_chat_cap_hit_returns_complete_false_and_no_fallback_rows(self):
         import chat

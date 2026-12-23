@@ -154,6 +154,8 @@ class Invoice(BaseModel):
     vendor_gstin: Optional[str] = None
     customer_gstin: Optional[str] = None
     buyer_gstin: Optional[str] = None
+    buyer_name: Optional[str] = None
+    billing_address: Optional[str] = None
     place_of_supply: Optional[str] = None
     gl_category: Optional[str] = "Other"
     cgst: Optional[float] = None
@@ -240,6 +242,8 @@ no preamble. The JSON must match this exact shape:
     "vendor_gstin": string or null,
     "customer_gstin": string or null,
     "buyer_gstin": string or null,
+    "buyer_name": string or null,
+    "billing_address": string or null,
     "place_of_supply": string or null,
     "gl_category": "IT Hardware" | "Software & SaaS" | "Telecom & Internet" | "Travel & Lodging" | "Food & Dining" | "Insurance & Finance" | "Utilities" | "Other",
     "invoice_date": string or null,
@@ -278,6 +282,8 @@ For "currency", infer it from symbols or text on the document (e.g. "₹" → "I
 location). Use the ISO code, not the symbol.
 
 For "vendor_gstin" and "customer_gstin": look for 15-character Indian GST numbers (e.g. "GSTIN", "GST Registration No."). If absent or foreign, leave as null.
+
+For "buyer_name" and "billing_address": extract the billed-to / customer name and full billing address if printed on the document; otherwise use null.
 
 For "cgst", "sgst", "igst": if separate GST amounts are broken down, extract them as numbers. "tax" should reflect the total tax amount.
 

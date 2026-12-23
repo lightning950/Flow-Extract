@@ -8,7 +8,8 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any, Optional
 
-from rag import DEFAULT_SEARCH_K, _extract_raw_text_for_result, search_invoice_text as rag_search_invoice_text
+import rag
+from rag import DEFAULT_SEARCH_K
 from ui_logic import filter_valid_results, load_results
 from validate import compute_gst_check
 
@@ -24,6 +25,19 @@ def _date_iso(inv) -> str:
     return d.isoformat() if hasattr(d, "isoformat") else str(d)
 
 
+def _in_date_range(inv, date_from: Optional[str], date_to: Optional[str]) -> bool:
+    if not date_from and not date_to:
+        return True
+    d_str = _date_iso(inv)
+    if not d_str:
+        return False
+    if date_from and d_str < date_from:
+        return False
+    if date_to and d_str > date_to:
+        return False
+    return True
+
+
 def get_spend_summary(
     group_by: str = "gl_category",
     date_from: Optional[str] = None,
@@ -31,33 +45,19 @@ def get_spend_summary(
 ) -> dict[str, Any]:
     """
     Aggregate document count, pre-tax subtotal, tax, and total amount grouped by
-    'gl_category', 'vendor', 'currency', or 'month' (YYYY-MM), excluding rejected and duplicate invoices.
+    'gl_category', 'vendor', 'currency', 'month' (YYYY-MM), 'billing_address', or 'buyer_name',
+    excluding rejected and duplicate invoices.
     """
-    if group_by in ("billing_address", "bill_to"):
-        return {
-            "group_by": group_by,
-            "supported": False,
-            "error": (
-                f"'{group_by}' is not a structured field in the Invoice schema "
-                "(only vendor, gl_category, currency, month, and place_of_supply are structured)."
-            ),
-            "excluded_rule": "Excludes rejected and duplicate invoices (matches Totals_by_Currency)",
-            "doc_ids": [],
-            "groups": [],
-        }
-
     valid = filter_valid_results(load_results())
     buckets: dict[tuple[str, str], dict[str, Any]] = {}
     all_doc_ids: list[str] = []
 
     for _, jp, res in valid:
         inv = res.invoice
-        d_str = _date_iso(inv)
-        if date_from and d_str and d_str < date_from:
-            continue
-        if date_to and d_str and d_str > date_to:
+        if not _in_date_range(inv, date_from, date_to):
             continue
 
+        d_str = _date_iso(inv)
         doc_id = _doc_id_for(jp, res)
         all_doc_ids.append(doc_id)
         curr = (inv.currency or "INR").upper()
@@ -67,6 +67,12 @@ def get_spend_summary(
             key_label = curr
         elif group_by == "month":
             key_label = d_str[:7] if len(d_str) >= 7 else "Unknown"
+        elif group_by in ("billing_address", "bill_to"):
+            addr = getattr(inv, "billing_address", None)
+            key_label = " ".join(str(addr).split()) if addr and str(addr).strip() else "Unknown Billing Address"
+        elif group_by == "buyer_name":
+            bname = getattr(inv, "buyer_name", None)
+            key_label = str(bname).strip() if bname and str(bname).strip() else "Unknown Buyer"
         else:
             key_label = getattr(inv, "gl_category", None) or "Other"
 
@@ -99,13 +105,52 @@ def get_spend_summary(
     }
 
 
+def get_tax_summary(
+    currency: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Summarize CGST, SGST, IGST, and total tax across valid (non-rejected, non-duplicate) invoices.
+    """
+    valid = filter_valid_results(load_results())
+    by_curr: dict[str, dict[str, Any]] = defaultdict(
+        lambda: {"document_count": 0, "cgst": 0.0, "sgst": 0.0, "igst": 0.0, "tax_total": 0.0}
+    )
+    doc_ids: list[str] = []
+
+    for _, jp, res in valid:
+        inv = res.invoice
+        if not _in_date_range(inv, date_from, date_to):
+            continue
+        curr = (inv.currency or "INR").upper()
+        if currency and curr != currency.upper():
+            continue
+        doc_ids.append(_doc_id_for(jp, res))
+        entry = by_curr[curr]
+        entry["document_count"] += 1
+        entry["cgst"] = round(entry["cgst"] + (inv.cgst or 0.0), 2)
+        entry["sgst"] = round(entry["sgst"] + (inv.sgst or 0.0), 2)
+        entry["igst"] = round(entry["igst"] + (inv.igst or 0.0), 2)
+        entry["tax_total"] = round(entry["tax_total"] + (inv.tax or 0.0), 2)
+
+    return {
+        "excluded_rule": "Excludes rejected and duplicate invoices",
+        "doc_ids": doc_ids,
+        "currencies": [{"currency": c, **vals} for c, vals in sorted(by_curr.items())],
+    }
+
+
 def get_tax_breakdown(
     vendor: Optional[str] = None,
     gl_category: Optional[str] = None,
+    exclude_gl_category: Optional[str] = None,
     group_by: str = "document",
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
 ) -> dict[str, Any]:
     """
-    Compute per-document CGST, SGST, IGST, and total tax, plus totals per group
+    Compute per-document CGST, SGST, IGST, and total tax, plus top-level summary and grouped totals
     ('document', 'gl_category', or 'vendor'), excluding rejected and duplicate invoices.
     """
     valid = filter_valid_results(load_results())
@@ -113,13 +158,22 @@ def get_tax_breakdown(
     buckets: dict[tuple[str, str], dict[str, Any]] = {}
     doc_ids: list[str] = []
 
+    total_cgst = 0.0
+    total_sgst = 0.0
+    total_igst = 0.0
+    total_tax = 0.0
+
     for _, jp, res in valid:
         inv = res.invoice
+        if not _in_date_range(inv, date_from, date_to):
+            continue
         v_name = inv.vendor_name or "Unknown Vendor"
         cat = getattr(inv, "gl_category", None) or "Other"
         if vendor and vendor.lower() not in v_name.lower():
             continue
         if gl_category and gl_category.lower() != cat.lower():
+            continue
+        if exclude_gl_category and exclude_gl_category.lower() == cat.lower():
             continue
 
         doc_id = _doc_id_for(jp, res)
@@ -129,6 +183,11 @@ def get_tax_breakdown(
         sgst = round(inv.sgst or 0.0, 2)
         igst = round(inv.igst or 0.0, 2)
         tax_total = round(inv.tax or 0.0, 2)
+
+        total_cgst = round(total_cgst + cgst, 2)
+        total_sgst = round(total_sgst + sgst, 2)
+        total_igst = round(total_igst + igst, 2)
+        total_tax = round(total_tax + tax_total, 2)
 
         if igst > 0 and (cgst > 0 or sgst > 0):
             tax_type = "Mixed"
@@ -182,8 +241,21 @@ def get_tax_breakdown(
     groups = sorted(buckets.values(), key=lambda r: (-r["tax_total"], r["group"]))
     return {
         "group_by": group_by,
-        "filters": {"vendor": vendor, "gl_category": gl_category},
+        "filters": {
+            "vendor": vendor,
+            "gl_category": gl_category,
+            "exclude_gl_category": exclude_gl_category,
+            "date_from": date_from,
+            "date_to": date_to,
+        },
         "excluded_rule": "Excludes rejected and duplicate invoices",
+        "summary": {
+            "document_count": len(documents),
+            "total_cgst": total_cgst,
+            "total_sgst": total_sgst,
+            "total_igst": total_igst,
+            "tax_total": total_tax,
+        },
         "doc_ids": doc_ids,
         "groups": groups,
         "documents": documents,
@@ -193,7 +265,7 @@ def get_tax_breakdown(
 def check_line_item_totals() -> dict[str, Any]:
     """
     Compare the sum of line_items.total against subtotal/total per valid document.
-    Returns only documents where abs(diff) > 0.01, plus checked_count and doc_ids.
+    Returns only documents where abs(diff) > 0.01, plus checked_count, mismatch_count, and doc_ids.
     """
     valid = filter_valid_results(load_results())
     checked_count = 0
@@ -234,37 +306,11 @@ def check_line_item_totals() -> dict[str, Any]:
 
     return {
         "checked_count": checked_count,
+        "mismatch_count": len(discrepancies),
         "discrepancy_count": len(discrepancies),
         "doc_ids": [d["document_id"] for d in discrepancies],
         "discrepancies": discrepancies,
         "excluded_rule": "Excludes rejected and duplicate invoices",
-    }
-
-
-def get_tax_summary(currency: Optional[str] = None) -> dict[str, Any]:
-    """
-    Summarize CGST, SGST, IGST, and total tax across valid (non-rejected, non-duplicate) invoices.
-    """
-    valid = filter_valid_results(load_results())
-    by_curr: dict[str, dict[str, Any]] = defaultdict(
-        lambda: {"document_count": 0, "cgst": 0.0, "sgst": 0.0, "igst": 0.0, "tax_total": 0.0}
-    )
-
-    for _, _, res in valid:
-        inv = res.invoice
-        curr = (inv.currency or "INR").upper()
-        if currency and curr != currency.upper():
-            continue
-        entry = by_curr[curr]
-        entry["document_count"] += 1
-        entry["cgst"] = round(entry["cgst"] + (inv.cgst or 0.0), 2)
-        entry["sgst"] = round(entry["sgst"] + (inv.sgst or 0.0), 2)
-        entry["igst"] = round(entry["igst"] + (inv.igst or 0.0), 2)
-        entry["tax_total"] = round(entry["tax_total"] + (inv.tax or 0.0), 2)
-
-    return {
-        "excluded_rule": "Excludes rejected and duplicate invoices",
-        "currencies": [{"currency": c, **vals} for c, vals in sorted(by_curr.items())],
     }
 
 
@@ -325,21 +371,30 @@ def list_exceptions(kind: str = "all") -> dict[str, Any]:
 def find_invoices(
     vendor: Optional[str] = None,
     gl_category: Optional[str] = None,
+    exclude_gl_category: Optional[str] = None,
     currency: Optional[str] = None,
     min_amount: Optional[float] = None,
     max_amount: Optional[float] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
 ) -> dict[str, Any]:
     """
-    Search valid (non-rejected, non-duplicate) invoices by vendor substring, GL category, currency, or amount range.
+    Search valid (non-rejected, non-duplicate) invoices by vendor substring, GL category,
+    excluded GL category, currency, amount range, or date range (YYYY-MM-DD).
     """
     valid = filter_valid_results(load_results())
     found: list[dict[str, Any]] = []
 
     for _, jp, res in valid:
         inv = res.invoice
+        if not _in_date_range(inv, date_from, date_to):
+            continue
         if vendor and vendor.lower() not in (inv.vendor_name or "").lower():
             continue
-        if gl_category and gl_category.lower() != (getattr(inv, "gl_category", None) or "Other").lower():
+        cat = getattr(inv, "gl_category", None) or "Other"
+        if gl_category and gl_category.lower() != cat.lower():
+            continue
+        if exclude_gl_category and exclude_gl_category.lower() == cat.lower():
             continue
         curr = (inv.currency or "INR").upper()
         if currency and currency.upper() != curr:
@@ -357,7 +412,7 @@ def find_invoices(
             "invoice_number": inv.invoice_number or "",
             "date": _date_iso(inv),
             "currency": curr,
-            "gl_category": getattr(inv, "gl_category", None) or "Other",
+            "gl_category": cat,
             "total": tot,
             "needs_review": res.needs_review,
         })
@@ -367,17 +422,17 @@ def find_invoices(
 
 def find_text_exact(term: str) -> dict[str, Any]:
     """
-    Exhaustive case-insensitive substring search over the raw extracted text of every valid
+    Exhaustive case-insensitive substring search over the cached raw extracted text of every valid
     (non-rejected, non-duplicate) invoice. Returns ALL matching Document IDs, snippets, and count.
     """
     needle = (term or "").strip().lower()
     if not needle:
-        return {"term": term, "count": 0, "matches": []}
+        return {"term": term, "count": 0, "doc_ids": [], "matches": []}
 
     valid = filter_valid_results(load_results())
     matches: list[dict[str, Any]] = []
     for sp, jp, res in valid:
-        raw_text = _extract_raw_text_for_result(sp, res)
+        raw_text = rag.get_cached_raw_text(sp, jp, res)
         idx = raw_text.lower().find(needle)
         if idx >= 0:
             start = max(0, idx - 60)
@@ -397,5 +452,5 @@ def search_invoice_text(query: str, k: int = DEFAULT_SEARCH_K) -> dict[str, Any]
     """
     Search raw invoice text chunks for open-ended content questions (payment terms, late fees, etc.).
     """
-    hits = rag_search_invoice_text(query=query, k=k)
+    hits = rag.search_invoice_text(query=query, k=k)
     return {"query": query, "count": len(hits), "chunks": hits}

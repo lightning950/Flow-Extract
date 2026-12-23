@@ -42,6 +42,7 @@ from ui_logic import (
     find_sample_file,
     generate_export_excel,
     generate_export_zip,
+    invalidate_results_cache,
     load_results,
     save_correction,
 )
@@ -82,6 +83,7 @@ def _rebuild_rag_index_safe() -> None:
 @app.on_event("startup")
 def _ensure_rag_index_on_startup():
     try:
+        invoice_rag.warm_embeddings()
         if not invoice_rag.index_exists() and OUTPUT_DIR.exists() and any(OUTPUT_DIR.glob("*.json")):
             _rebuild_rag_index_safe()
     except Exception as e:
@@ -527,6 +529,7 @@ def upload_invoice(file: UploadFile = File(...)):
             except Exception as audit_err:
                 print(f"[Upload Warning] Audit event logging failed: {audit_err}")
 
+            invalidate_results_cache()
             _rebuild_rag_index_safe()
             return get_invoice_detail(target_stem)
         except HTTPException:
@@ -604,6 +607,8 @@ def delete_invoice(invoice_id: str):
             except Exception:
                 pass
 
+    invalidate_results_cache()
+    invoice_rag.invalidate_raw_text_cache(OUTPUT_DIR / f"{invoice_id}.json")
     _rebuild_rag_index_safe()
     return {"status": "deleted", "id": invoice_id}
 
@@ -681,6 +686,7 @@ def reject_invoice(invoice_id: str, body: RejectRequest = RejectRequest()):
         except Exception:
             pass
 
+    invalidate_results_cache()
     _rebuild_rag_index_safe()
     return get_invoice_detail(invoice_id)
 
@@ -762,6 +768,7 @@ def restore_invoice(invoice_id: str):
         except Exception:
             pass
 
+    invalidate_results_cache()
     _rebuild_rag_index_safe()
     return get_invoice_detail(invoice_id)
 
@@ -886,6 +893,7 @@ def update_invoice(invoice_id: str, payload: dict[str, Any]):
         except Exception as e:
             print(f"[Audit Warning] Failed to log update validated event: {e}")
 
+    invalidate_results_cache()
     humanized_issues = [humanize_issue(i, saved_result.invoice) for i in saved_result.validation_issues]
     confidence_notes = [
         humanize_confidence_warning(fc)

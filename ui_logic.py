@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import threading
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,27 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 PDF_EXTENSIONS = {".pdf"}
 EMAIL_EXTENSIONS = {".eml"}
 
+_results_cache_lock = threading.RLock()
+_results_cache: dict[str, Any] = {
+    "dir": None,
+    "snapshot": None,
+    "results": None,
+}
+
+
+def _output_snapshot() -> tuple[tuple[str, int], ...]:
+    if not OUTPUT_DIR.exists():
+        return ()
+    return tuple((jp.name, jp.stat().st_mtime_ns) for jp in sorted(OUTPUT_DIR.glob("*.json")))
+
+
+def invalidate_results_cache() -> None:
+    """Clear the in-memory load_results cache (called on upload, edit, reject, restore, delete)."""
+    with _results_cache_lock:
+        _results_cache["dir"] = None
+        _results_cache["snapshot"] = None
+        _results_cache["results"] = None
+
 
 def find_sample_file(stem: str) -> Path | None:
     """Find the matching source file by stem, regardless of extension."""
@@ -35,71 +57,87 @@ def find_sample_file(stem: str) -> Path | None:
 
 
 def load_results() -> list[tuple[Path | None, Path, ExtractionResult]]:
-    """Load every output JSON, paired with its source file."""
-    raw_entries: list[tuple[Path | None, Path, ExtractionResult]] = []
-    if not OUTPUT_DIR.exists():
-        return []
+    """Load every output JSON, paired with its source file, cached by output/*.json mtimes."""
+    out_dir_str = str(OUTPUT_DIR)
+    with _results_cache_lock:
+        snap = _output_snapshot()
+        if (
+            _results_cache["dir"] == out_dir_str
+            and _results_cache["snapshot"] == snap
+            and _results_cache["results"] is not None
+        ):
+            return list(_results_cache["results"])
 
-    for idx, json_path in enumerate(sorted(OUTPUT_DIR.glob("*.json")), 1):
-        try:
-            data = json.loads(json_path.read_text(encoding="utf-8"))
-            result = ExtractionResult(**data)
-            if not getattr(result, "document_id", None):
-                result.document_id = f"DOC-{idx:04d}"
-            source_path = find_sample_file(json_path.stem)
-            raw_entries.append((source_path, json_path, result))
-        except Exception as e:
-            print(f"Error loading {json_path.name}: {e}")
+        raw_entries: list[tuple[Path | None, Path, ExtractionResult]] = []
+        if not OUTPUT_DIR.exists():
+            _results_cache["dir"] = out_dir_str
+            _results_cache["snapshot"] = ()
+            _results_cache["results"] = []
+            return []
 
-    # Build index of existing invoices for cross-document duplicate detection (excluding rejected)
-    existing_index = [
-        {
-            "id": jp.stem,
-            "source_file": sp.name if sp else jp.stem,
-            "vendor_name": r.invoice.vendor_name,
-            "invoice_number": r.invoice.invoice_number,
-            "total": r.invoice.total,
-            "human_reviewed": r.human_reviewed,
-            "mtime": jp.stat().st_mtime if jp.exists() else 0.0,
-        }
-        for sp, jp, r in raw_entries
-        if not getattr(r, "rejected", False)
-    ]
+        for idx, json_path in enumerate(sorted(OUTPUT_DIR.glob("*.json")), 1):
+            try:
+                data = json.loads(json_path.read_text(encoding="utf-8"))
+                result = ExtractionResult(**data)
+                if not getattr(result, "document_id", None):
+                    result.document_id = f"DOC-{idx:04d}"
+                source_path = find_sample_file(json_path.stem)
+                raw_entries.append((source_path, json_path, result))
+            except Exception as e:
+                print(f"Error loading {json_path.name}: {e}")
 
-    results = []
-    for source_path, json_path, result in raw_entries:
-        # Dynamic re-validation: keep unreviewed non-rejected files synchronized with engine rules
-        if not result.human_reviewed and not getattr(result, "rejected", False):
-            fresh_issues = validate_invoice(
-                result.invoice,
-                existing_invoices=existing_index,
-                current_id=json_path.stem,
-                current_mtime=json_path.stat().st_mtime if json_path.exists() else None,
-            )
-            fresh_needs_review = compute_needs_review(
-                fresh_issues,
-                result.field_confidences,
-                result.human_reviewed,
-                invoice=result.invoice,
-            )
-            if fresh_needs_review != result.needs_review or len(fresh_issues) != len(result.validation_issues):
-                result.validation_issues = fresh_issues
-                result.needs_review = fresh_needs_review
-                try:
-                    json_path.write_text(result.model_dump_json(indent=2), encoding="utf-8")
-                except Exception:
-                    pass
-        elif getattr(result, "rejected", False):
-            # Clean duplicate issues from already rejected invoices if any remained
-            if any(getattr(i, "check", None) == "duplicate_invoice" for i in result.validation_issues):
-                result.validation_issues = [i for i in result.validation_issues if getattr(i, "check", None) != "duplicate_invoice"]
-                try:
-                    json_path.write_text(result.model_dump_json(indent=2), encoding="utf-8")
-                except Exception:
-                    pass
-        results.append((source_path, json_path, result))
+        # Build index of existing invoices for cross-document duplicate detection (excluding rejected)
+        existing_index = [
+            {
+                "id": jp.stem,
+                "source_file": sp.name if sp else jp.stem,
+                "vendor_name": r.invoice.vendor_name,
+                "invoice_number": r.invoice.invoice_number,
+                "total": r.invoice.total,
+                "human_reviewed": r.human_reviewed,
+                "mtime": jp.stat().st_mtime if jp.exists() else 0.0,
+            }
+            for sp, jp, r in raw_entries
+            if not getattr(r, "rejected", False)
+        ]
 
-    return results
+        results = []
+        for source_path, json_path, result in raw_entries:
+            # Dynamic re-validation: keep unreviewed non-rejected files synchronized with engine rules
+            if not result.human_reviewed and not getattr(result, "rejected", False):
+                fresh_issues = validate_invoice(
+                    result.invoice,
+                    existing_invoices=existing_index,
+                    current_id=json_path.stem,
+                    current_mtime=json_path.stat().st_mtime if json_path.exists() else None,
+                )
+                fresh_needs_review = compute_needs_review(
+                    fresh_issues,
+                    result.field_confidences,
+                    result.human_reviewed,
+                    invoice=result.invoice,
+                )
+                if fresh_needs_review != result.needs_review or len(fresh_issues) != len(result.validation_issues):
+                    result.validation_issues = fresh_issues
+                    result.needs_review = fresh_needs_review
+                    try:
+                        json_path.write_text(result.model_dump_json(indent=2), encoding="utf-8")
+                    except Exception:
+                        pass
+            elif getattr(result, "rejected", False):
+                # Clean duplicate issues from already rejected invoices if any remained
+                if any(getattr(i, "check", None) == "duplicate_invoice" for i in result.validation_issues):
+                    result.validation_issues = [i for i in result.validation_issues if getattr(i, "check", None) != "duplicate_invoice"]
+                    try:
+                        json_path.write_text(result.model_dump_json(indent=2), encoding="utf-8")
+                    except Exception:
+                        pass
+            results.append((source_path, json_path, result))
+
+        _results_cache["dir"] = out_dir_str
+        _results_cache["snapshot"] = _output_snapshot()
+        _results_cache["results"] = list(results)
+        return results
 
 
 def filter_valid_results(
