@@ -1,11 +1,50 @@
 import type { ChatMessage, ChatResponse, ChatRow } from '../types';
 
 export type RightPanelTab = 'review' | 'activity' | 'ask';
+export type AskWorkspaceState = 'empty_workspace' | 'no_valid_invoices' | 'ready';
 
 export const TABLE_PREVIEW_LIMIT = 5;
+export const MAX_QUESTION_CHARS = 1000;
+export const CHAR_WARN_THRESHOLD = 800;
 
 export function toggleAskTab(current: RightPanelTab): RightPanelTab {
   return current === 'ask' ? 'review' : 'ask';
+}
+
+export function deriveAskWorkspaceState(
+  totalInvoices: number,
+  validCount: number
+): AskWorkspaceState {
+  if (totalInvoices === 0) return 'empty_workspace';
+  if (validCount === 0) return 'no_valid_invoices';
+  return 'ready';
+}
+
+export function getCharacterCountState(text: string): {
+  length: number;
+  showCounter: boolean;
+  isOverLimit: boolean;
+} {
+  const length = text.length;
+  return {
+    length,
+    showCounter: length >= CHAR_WARN_THRESHOLD,
+    isOverLimit: length > MAX_QUESTION_CHARS,
+  };
+}
+
+export function buildDynamicStarterPrompts(
+  categories: string[] = [],
+  vendors: string[] = []
+): string[] {
+  const topCat = categories.find((c) => c && c !== 'Other') || categories[0];
+  const topVendor = vendors.find((v) => Boolean(v && v.trim()));
+  return [
+    topCat ? `Total spend on ${topCat}` : 'Total spend by category',
+    'What still needs review?',
+    topVendor ? `GST breakdown for ${topVendor}` : 'Show GST mismatches',
+    'Check line-item totals',
+  ];
 }
 
 export function getVisibleChatRows(
@@ -46,6 +85,7 @@ export function appendPendingChatTurn(
     id: assistantId,
     role: 'assistant',
     content: '',
+    questionText: question,
     loaderStatus: 'working',
   };
   return [...messages, userMsg, pendingAssistantMsg];
@@ -54,20 +94,29 @@ export function appendPendingChatTurn(
 export function resolvePendingChatMessage(
   messages: ChatMessage[],
   assistantId: string,
-  res: ChatResponse
+  res: ChatResponse,
+  questionText?: string
 ): ChatMessage[] {
+  const kind = res.kind || 'answer';
+  const isErr = kind === 'error';
   const isComplete = res.complete !== false;
   return messages.map((m) =>
     m.id === assistantId
       ? {
           ...m,
+          kind,
           content: res.answer,
           toolCalls: res.tool_calls,
           sources: res.sources,
-          rows: isComplete ? res.rows : [],
+          rows: !isErr && isComplete && kind === 'answer' ? res.rows : [],
+          error: isErr,
           complete: isComplete,
           totalMs: res.total_ms,
-          loaderStatus: isComplete ? 'done' : 'error',
+          counts: res.counts,
+          done: res.done,
+          total: res.total,
+          questionText: questionText ?? m.questionText,
+          loaderStatus: isErr || !isComplete ? 'error' : kind === 'indexing' ? 'working' : 'done',
         }
       : m
   );
@@ -76,14 +125,17 @@ export function resolvePendingChatMessage(
 export function failPendingChatMessage(
   messages: ChatMessage[],
   assistantId: string,
-  detail: string
+  detail: string,
+  questionText?: string
 ): ChatMessage[] {
   return messages.map((m) =>
     m.id === assistantId
       ? {
           ...m,
+          kind: 'error',
           content: detail,
           error: true,
+          questionText: questionText ?? m.questionText,
           loaderStatus: 'error',
         }
       : m

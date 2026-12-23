@@ -23,6 +23,15 @@ _chroma_cache: dict[str, Chroma] = {}
 _raw_text_lock = threading.Lock()
 _raw_text_cache: dict[str, tuple[int, str]] = {}
 
+_index_progress_lock = threading.Lock()
+_index_progress: dict[str, Any] = {"in_progress": False, "done": 0, "total": 0}
+
+
+def get_index_status() -> dict[str, Any]:
+    """Return current RAG index build progress."""
+    with _index_progress_lock:
+        return dict(_index_progress)
+
 
 def _get_embeddings() -> HuggingFaceEmbeddings:
     """Lazy-load the local HuggingFace embedding model once in a thread-safe singleton."""
@@ -187,14 +196,26 @@ def build_index_from_results(results: list[tuple[Path | None, Path, Any]], persi
     from ui_logic import filter_valid_results
 
     valid_results = filter_valid_results(results)
-    docs: list[tuple[str, str, dict[str, Any]]] = []
-    for src_path, json_path, res in valid_results:
-        doc_id = getattr(res, "document_id", None) or f"DOC-{json_path.stem}"
-        raw_text = get_cached_raw_text(src_path, json_path, res)
-        docs.append((doc_id, raw_text, {"invoice_id": json_path.stem, "vendor": res.invoice.vendor_name or ""}))
+    total = len(valid_results)
+    with _index_progress_lock:
+        _index_progress["in_progress"] = True
+        _index_progress["done"] = 0
+        _index_progress["total"] = total
 
-    build_index(docs, persist_dir=persist_dir)
-    return len(docs)
+    try:
+        docs: list[tuple[str, str, dict[str, Any]]] = []
+        for idx, (src_path, json_path, res) in enumerate(valid_results, 1):
+            doc_id = getattr(res, "document_id", None) or f"DOC-{json_path.stem}"
+            raw_text = get_cached_raw_text(src_path, json_path, res)
+            docs.append((doc_id, raw_text, {"invoice_id": json_path.stem, "vendor": res.invoice.vendor_name or ""}))
+            with _index_progress_lock:
+                _index_progress["done"] = idx
+
+        build_index(docs, persist_dir=persist_dir)
+        return len(docs)
+    finally:
+        with _index_progress_lock:
+            _index_progress["in_progress"] = False
 
 
 def index_exists(persist_dir: str = DEFAULT_PERSIST_DIR) -> bool:

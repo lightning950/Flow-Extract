@@ -293,6 +293,101 @@ kbd {
 .chat-msg-loader.has-content {
   margin-bottom: var(--sp-2);
 }
+.assistant-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--text-2);
+}
+.assistant-avatar[data-expression="concerned"] {
+  color: var(--err-fg);
+}
+.chat-welcome-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-3);
+}
+.chat-welcome-line {
+  margin: 0;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--text);
+}
+.chat-system-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--sp-2);
+}
+.chat-empty-title {
+  margin: 0;
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text);
+}
+.chat-system-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-2);
+}
+.chat-indexing-text {
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.chat-system-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+}
+.chat-inline-starters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: var(--sp-2);
+}
+.chat-starter-chip {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-full);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+}
+.chat-starter-chip:hover:not(:disabled) {
+  background: var(--muted);
+  color: var(--text);
+}
+.chat-input-wrap {
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+.chat-textarea {
+  resize: none;
+  min-height: 34px;
+  max-height: 96px;
+  line-height: 1.4;
+  padding-top: 7px;
+  padding-bottom: 7px;
+}
+.chat-char-count {
+  align-self: flex-end;
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.chat-char-count.over {
+  color: var(--err-fg);
+  font-weight: 600;
+}
 .chat-doc-link {
   display: inline;
   background: none;

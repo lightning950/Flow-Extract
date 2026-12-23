@@ -1,9 +1,14 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  CHAR_WARN_THRESHOLD,
+  MAX_QUESTION_CHARS,
   TABLE_PREVIEW_LIMIT,
   appendPendingChatTurn,
+  buildDynamicStarterPrompts,
+  deriveAskWorkspaceState,
   failPendingChatMessage,
+  getCharacterCountState,
   getVisibleChatRows,
   resolvePendingChatMessage,
   shouldShowSourcesRow,
@@ -99,5 +104,41 @@ describe('askPanel helpers', () => {
     assert.equal(msgs[5].loaderStatus, 'error');
     assert.equal(msgs[5].complete, false);
     assert.deepEqual(msgs[5].rows, []);
+  });
+
+  it('derives workspace states, dynamic starter prompts, char counter, and system response kinds', () => {
+    assert.equal(deriveAskWorkspaceState(0, 0), 'empty_workspace');
+    assert.equal(deriveAskWorkspaceState(5, 0), 'no_valid_invoices');
+    assert.equal(deriveAskWorkspaceState(5, 3), 'ready');
+
+    const prompts = buildDynamicStarterPrompts(['Other', 'IT Hardware'], ['Clicktech Retail']);
+    assert.equal(prompts.length, 4);
+    assert.equal(prompts[0], 'Total spend on IT Hardware');
+    assert.equal(prompts[2], 'GST breakdown for Clicktech Retail');
+
+    assert.equal(getCharacterCountState('short').showCounter, false);
+    assert.equal(getCharacterCountState('x'.repeat(CHAR_WARN_THRESHOLD)).showCounter, true);
+    assert.equal(getCharacterCountState('x'.repeat(MAX_QUESTION_CHARS + 1)).isOverLimit, true);
+
+    let msgs: ChatMessage[] = appendPendingChatTurn([], 'Capital of France?', 'u-off', 'a-off');
+    msgs = resolvePendingChatMessage(
+      msgs,
+      'a-off',
+      { kind: 'off_topic', answer: 'Only invoices.', tool_calls: [], sources: [], rows: [] },
+      'Capital of France?'
+    );
+    assert.equal(msgs[1].kind, 'off_topic');
+    assert.equal(msgs[1].questionText, 'Capital of France?');
+
+    let errMsgs: ChatMessage[] = appendPendingChatTurn([], 'Total spend?', 'u-err', 'a-err');
+    errMsgs = resolvePendingChatMessage(
+      errMsgs,
+      'a-err',
+      { kind: 'error', answer: 'Rate limited.', tool_calls: [], sources: [], rows: [], complete: false },
+      'Total spend?'
+    );
+    assert.equal(errMsgs[1].kind, 'error');
+    assert.equal(errMsgs[1].error, true);
+    assert.equal(errMsgs[1].questionText, 'Total spend?');
   });
 });

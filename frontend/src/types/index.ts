@@ -181,25 +181,45 @@ export interface ChatRow {
   currency: string;
 }
 
+export type ChatResponseKind =
+  | 'answer'
+  | 'empty_workspace'
+  | 'no_valid_invoices'
+  | 'indexing'
+  | 'greeting'
+  | 'off_topic'
+  | 'no_results'
+  | 'error';
+
 export interface ChatResponse {
+  kind?: ChatResponseKind;
   answer: string;
   tool_calls: ChatToolCall[];
   sources: string[];
   rows?: ChatRow[];
   complete?: boolean;
   total_ms?: number;
+  counts?: { rejected: number; duplicates: number };
+  done?: number;
+  total?: number;
+  error_code?: string;
 }
 
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  kind?: ChatResponseKind;
   toolCalls?: ChatToolCall[];
   sources?: string[];
   rows?: ChatRow[];
   error?: boolean;
   complete?: boolean;
   totalMs?: number;
+  counts?: { rejected: number; duplicates: number };
+  done?: number;
+  total?: number;
+  questionText?: string;
   loaderStatus?: 'working' | 'done' | 'error';
 }
 

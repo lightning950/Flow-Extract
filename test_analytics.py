@@ -244,6 +244,80 @@ class TestAnalyticsAndRag(unittest.TestCase):
         self.assertGreaterEqual(res["total_ms"], 0)
         self.assertEqual(len(res["timings"]), chat.MAX_TOOL_TURNS * 2 + 1)
 
+    def test_chat_all_backend_kinds_and_guards(self):
+        import chat
+        from types import SimpleNamespace
+
+        # 1. Empty workspace
+        with patch("chat.load_results", return_value=[]):
+            res_empty = chat.ask_invoices("Total spend?")
+        self.assertEqual(res_empty["kind"], "empty_workspace")
+
+        # 2. No valid invoices (all rejected or duplicate)
+        r_rej = ExtractionResult(document_id="DOC-0001", invoice=Invoice(vendor_name="V", invoice_number="1"), rejected=True)
+        r_ok1 = ExtractionResult(document_id="DOC-0002", invoice=Invoice(vendor_name="V", invoice_number="2"))
+        r_ok2 = ExtractionResult(document_id="DOC-0003", invoice=Invoice(vendor_name="V", invoice_number="2"))
+        with patch("chat.load_results", return_value=[(None, Path("1.json"), r_rej)]):
+            res_novalid = chat.ask_invoices("Total spend?")
+        self.assertEqual(res_novalid["kind"], "no_valid_invoices")
+        self.assertEqual(res_novalid["counts"], {"rejected": 1, "duplicates": 0})
+
+        # 3. Indexing in progress
+        with patch("chat.load_results", return_value=[(None, Path("2.json"), r_ok1)]), patch(
+            "chat.rag.get_index_status", return_value={"in_progress": True, "done": 3, "total": 11}
+        ):
+            res_idx = chat.ask_invoices("Total spend?")
+        self.assertEqual(res_idx["kind"], "indexing")
+        self.assertEqual(res_idx["done"], 3)
+        self.assertEqual(res_idx["total"], 11)
+
+        # 4. Greeting / thanks (no model call)
+        with patch("chat.load_results", return_value=[(None, Path("2.json"), r_ok1)]), patch(
+            "chat.rag.get_index_status", return_value={"in_progress": False, "done": 0, "total": 0}
+        ):
+            res_hi = chat.ask_invoices("hi!")
+            res_thx = chat.ask_invoices("Thanks")
+        self.assertEqual(res_hi["kind"], "greeting")
+        self.assertEqual(res_thx["kind"], "greeting")
+
+        # 5. Input > 1000 chars rejected
+        with self.assertRaises(ValueError):
+            chat.ask_invoices("a" * (chat.MAX_QUESTION_CHARS + 1))
+
+        # 6. Off-topic (no tool called, non-invoice question)
+        off_resp = SimpleNamespace(
+            candidates=[SimpleNamespace(content=SimpleNamespace(parts=[]))],
+            text="This tool only answers questions about the imported invoices. Try 'Total spend by category' or 'What still needs review?'.",
+        )
+        with patch("chat.load_results", return_value=[(None, Path("2.json"), r_ok1)]), patch(
+            "chat.rag.get_index_status", return_value={"in_progress": False, "done": 0, "total": 0}
+        ), patch("chat._call_model_turn", return_value=off_resp):
+            res_off = chat.ask_invoices("What is the capital of France?")
+        self.assertEqual(res_off["kind"], "off_topic")
+
+        # 7. Tools returned no results -> no_results
+        fc_empty = SimpleNamespace(name="find_invoices", args={"vendor": "NonExistent"})
+        tool_resp = SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(function_call=fc_empty)]))], text=None)
+        final_empty = SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[]))], text="")
+        with patch("chat.load_results", return_value=[(None, Path("2.json"), r_ok1)]), patch(
+            "analytics.load_results", return_value=[(None, Path("2.json"), r_ok1)]
+        ), patch("chat.rag.get_index_status", return_value={"in_progress": False, "done": 0, "total": 0}), patch(
+            "chat._call_model_turn", side_effect=[tool_resp, final_empty]
+        ):
+            res_none = chat.ask_invoices("Show invoices from NonExistent")
+        self.assertEqual(res_none["kind"], "no_results")
+        self.assertEqual(res_none["rows"], [])
+
+        # 8. Error (missing API key / rate limit) -> kind: "error", no stack trace
+        with patch("chat.load_results", return_value=[(None, Path("2.json"), r_ok1)]), patch(
+            "chat.rag.get_index_status", return_value={"in_progress": False, "done": 0, "total": 0}
+        ), patch("chat._call_model_turn", side_effect=RuntimeError("Missing GOOGLE_API_KEY")):
+            res_err = chat.ask_invoices("Total spend?")
+        self.assertEqual(res_err["kind"], "error")
+        self.assertEqual(res_err["error_code"], "missing_api_key")
+        self.assertNotIn("Traceback", res_err["answer"])
+        self.assertEqual(r_ok2.document_id, "DOC-0003")
+
 
 if __name__ == "__main__":
     unittest.main()

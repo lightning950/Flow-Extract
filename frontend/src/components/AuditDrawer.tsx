@@ -7,7 +7,7 @@ import {
   getAuditActorLabel,
 } from '../utils/activityTimeline';
 import { saveInvoiceCorrection, fetchInvoiceEvents, addInvoiceNote } from '../api/client';
-import { AskPanel } from './AskPanel';
+import { AskPanel, type AskWorkspaceMeta } from './AskPanel';
 import type { RightPanelTab } from '../utils/askPanel';
 
 const CopyFilenameButton: React.FC<{ text: string }> = ({ text }) => {
@@ -50,6 +50,9 @@ interface AuditDrawerProps {
   onSaveToast?: () => void;
   onSelectInvoice?: (id: string) => void;
   onSelectDocId?: (docId: string) => void;
+  askWorkspaceMeta?: AskWorkspaceMeta;
+  onRequestImport?: () => void;
+  onShowQueueTab?: (tab: 'REJECTED' | 'NEEDS_REVIEW') => void;
 }
 
 export const AuditDrawer: React.FC<AuditDrawerProps> = ({
@@ -60,6 +63,9 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
   onSaveToast,
   onSelectInvoice,
   onSelectDocId,
+  askWorkspaceMeta,
+  onRequestImport,
+  onShowQueueTab,
 }) => {
   const [formData, setFormData] = useState<Partial<InvoiceData>>({});
   const [initialData, setInitialData] = useState<Partial<InvoiceData>>({});
@@ -458,6 +464,9 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
       <AskPanel
         isActive={tab === 'ask'}
         onSelectDocId={(docId) => onSelectDocId?.(docId)}
+        workspaceMeta={askWorkspaceMeta}
+        onRequestImport={onRequestImport}
+        onShowQueueTab={onShowQueueTab}
       />
 
       <div className="panel-scroll" id="panel" hidden={tab === 'ask'}>

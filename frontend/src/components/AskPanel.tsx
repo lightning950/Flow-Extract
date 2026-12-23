@@ -1,28 +1,38 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { ChatMessage, ChatRow } from '../types';
 import { askInvoices } from '../api/client';
 import { formatDisplayDate, formatMoney } from '../utils/format';
 import {
+  MAX_QUESTION_CHARS,
   appendPendingChatTurn,
+  buildDynamicStarterPrompts,
+  deriveAskWorkspaceState,
   failPendingChatMessage,
+  getCharacterCountState,
   getVisibleChatRows,
   resolvePendingChatMessage,
   shouldShowSourcesRow,
 } from '../utils/askPanel';
+import { AssistantAvatar } from './AssistantAvatar';
 import LatticeLoader from './LatticeLoader';
 
-const STARTER_PROMPTS = [
-  'Total spend by category',
-  'What still needs review?',
-  'Show GST mismatches',
-  'Which invoices mention a late fee?',
-];
+export interface AskWorkspaceMeta {
+  totalInvoices: number;
+  validCount: number;
+  rejectedCount: number;
+  duplicateCount: number;
+  categories: string[];
+  vendors: string[];
+}
 
 interface AskPanelProps {
   isActive: boolean;
   onSelectDocId: (docId: string) => void;
+  workspaceMeta?: AskWorkspaceMeta;
+  onRequestImport?: () => void;
+  onShowQueueTab?: (tab: 'REJECTED' | 'NEEDS_REVIEW') => void;
 }
 
 const ChatRowsTable: React.FC<{
@@ -78,19 +88,42 @@ const ChatRowsTable: React.FC<{
   );
 };
 
-export const AskPanel: React.FC<AskPanelProps> = ({ isActive, onSelectDocId }) => {
+export const AskPanel: React.FC<AskPanelProps> = ({
+  isActive,
+  onSelectDocId,
+  workspaceMeta,
+  onRequestImport,
+  onShowQueueTab,
+}) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const workspaceState = workspaceMeta
+    ? deriveAskWorkspaceState(workspaceMeta.totalInvoices, workspaceMeta.validCount)
+    : 'ready';
+  const isEmptyWorkspace = workspaceState === 'empty_workspace';
+  const starterPrompts = useMemo(
+    () => buildDynamicStarterPrompts(workspaceMeta?.categories, workspaceMeta?.vendors),
+    [workspaceMeta?.categories, workspaceMeta?.vendors]
+  );
+  const charState = useMemo(() => getCharacterCountState(input), [input]);
 
   useEffect(() => {
-    if (isActive) {
+    return () => {
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isActive && !isEmptyWorkspace) {
       const t = setTimeout(() => inputRef.current?.focus(), 40);
       return () => clearTimeout(t);
     }
-  }, [isActive]);
+  }, [isActive, isEmptyWorkspace]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -98,35 +131,50 @@ export const AskPanel: React.FC<AskPanelProps> = ({ isActive, onSelectDocId }) =
     }
   }, [messages, isLoading]);
 
+  const runRequestForAssistantId = async (
+    q: string,
+    assistantId: string,
+    historyPayload: Array<{ role: 'user' | 'assistant'; content: string }>
+  ) => {
+    try {
+      const res = await askInvoices(q, historyPayload);
+      setMessages((prev) => resolvePendingChatMessage(prev, assistantId, res, q));
+      if (res.kind === 'indexing') {
+        retryTimerRef.current = setTimeout(() => {
+          void runRequestForAssistantId(q, assistantId, historyPayload);
+        }, 1200);
+        return;
+      }
+      setIsLoading(false);
+    } catch (err: any) {
+      const detail =
+        err?.response?.data?.detail ||
+        err?.message ||
+        'Could not complete the request. Please click Retry.';
+      setMessages((prev) => failPendingChatMessage(prev, assistantId, detail, q));
+      setIsLoading(false);
+    }
+  };
+
   const sendQuestion = async (questionText: string) => {
     const q = questionText.trim();
-    if (!q || isLoading) return;
+    if (!q || isLoading || isEmptyWorkspace || q.length > MAX_QUESTION_CHARS) return;
 
     const now = Date.now();
     const userId = `u-${now}`;
     const assistantId = `a-${now}-${Math.random().toString(36).slice(2, 6)}`;
 
     const historyPayload = messages
-      .filter((m) => !m.error && m.loaderStatus !== 'working')
+      .filter((m) => !m.error && m.loaderStatus !== 'working' && m.kind !== 'indexing')
       .slice(-6)
       .map((m) => ({ role: m.role, content: m.content }));
 
     setMessages((prev) => appendPendingChatTurn(prev, q, userId, assistantId));
-    setInput('');
-    setIsLoading(true);
-
-    try {
-      const res = await askInvoices(q, historyPayload);
-      setMessages((prev) => resolvePendingChatMessage(prev, assistantId, res));
-    } catch (err: any) {
-      const detail =
-        err?.response?.data?.detail ||
-        err?.message ||
-        'Could not complete the request.';
-      setMessages((prev) => failPendingChatMessage(prev, assistantId, detail));
-    } finally {
-      setIsLoading(false);
+    if (questionText === input) {
+      setInput('');
     }
+    setIsLoading(true);
+    await runRequestForAssistantId(q, assistantId, historyPayload);
   };
 
   const linkifyDocIds = (children: React.ReactNode): React.ReactNode => {
@@ -154,6 +202,107 @@ export const AskPanel: React.FC<AskPanelProps> = ({ isActive, onSelectDocId }) =
     });
   };
 
+  const renderSystemHeader = (msg: ChatMessage) => {
+    if (msg.loaderStatus === 'working' && !msg.content) {
+      return (
+        <div className="chat-system-row">
+          <AssistantAvatar expression="thinking" size={24} />
+          <div className="chat-msg-loader">
+            <LatticeLoader
+              status="working"
+              grid={3}
+              pattern="orbit"
+              shape="square"
+              cellSize={5}
+              gap={2}
+              fontSize={13}
+              glow={false}
+              showTimer
+              label="Thinking"
+              doneLabel="Done in"
+              errorLabel="Failed after"
+              doneColor="var(--ok-fg)"
+              errorColor="var(--err-fg)"
+            />
+          </div>
+        </div>
+      );
+    }
+
+    if (msg.kind === 'indexing') {
+      return (
+        <div className="chat-system-row">
+          <AssistantAvatar expression="thinking" size={24} />
+          <span className="chat-indexing-text">
+            Indexing {msg.total ?? 0} invoices...
+          </span>
+        </div>
+      );
+    }
+
+    const isSystemKind =
+      msg.kind === 'empty_workspace' ||
+      msg.kind === 'no_valid_invoices' ||
+      msg.kind === 'off_topic' ||
+      msg.kind === 'no_results' ||
+      msg.kind === 'error';
+
+    if (isSystemKind) {
+      const expr =
+        msg.kind === 'error' || msg.kind === 'no_valid_invoices' ? 'concerned' : 'neutral';
+      return (
+        <div className="chat-system-row">
+          <AssistantAvatar expression={expr} size={24} />
+          {msg.loaderStatus && (
+            <div className="chat-msg-loader">
+              <LatticeLoader
+                status={msg.loaderStatus}
+                grid={3}
+                pattern="orbit"
+                shape="square"
+                cellSize={5}
+                gap={2}
+                fontSize={13}
+                glow={false}
+                showTimer
+                label="Thinking"
+                doneLabel="Done in"
+                errorLabel={msg.complete === false ? 'Stopped after' : 'Failed after'}
+                doneColor="var(--ok-fg)"
+                errorColor={msg.complete === false ? 'var(--warn-fg)' : 'var(--err-fg)'}
+              />
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    if (msg.loaderStatus) {
+      return (
+        <div className={`chat-msg-loader${msg.content ? ' has-content' : ''}`}>
+          <LatticeLoader
+            status={msg.loaderStatus}
+            grid={3}
+            pattern="orbit"
+            shape="square"
+            cellSize={5}
+            gap={2}
+            fontSize={13}
+            glow={false}
+            showTimer
+            label="Thinking"
+            doneLabel="Done in"
+            errorLabel={msg.complete === false ? 'Stopped after' : 'Failed after'}
+            doneColor="var(--ok-fg)"
+            errorColor={msg.complete === false ? 'var(--warn-fg)' : 'var(--err-fg)'}
+          />
+        </div>
+      );
+    }
+
+    return null;
+  };
+
   return (
     <div className="ask-panel" hidden={!isActive}>
       <div className="ask-panel-head">
@@ -162,23 +311,75 @@ export const AskPanel: React.FC<AskPanelProps> = ({ isActive, onSelectDocId }) =
 
       <div className="ask-panel-body" ref={scrollRef}>
         {messages.length === 0 ? (
-          <div className="chat-empty">
-            <p className="chat-empty-desc">
-              Ask about spend totals, tax breakdowns, review exceptions, or invoice wording.
-            </p>
-            <div className="chat-starters" role="group" aria-label="Suggested questions">
-              {STARTER_PROMPTS.map((prompt) => (
+          workspaceState === 'empty_workspace' ? (
+            <div className="chat-empty chat-system-card">
+              <AssistantAvatar expression="neutral" size={30} />
+              <h4 className="chat-empty-title">No invoices yet</h4>
+              <p className="chat-empty-desc">
+                Import PDF or image invoices to start asking questions about spend, tax, and review items.
+              </p>
+              {onRequestImport && (
                 <button
-                  key={prompt}
                   type="button"
-                  className="chat-starter-btn"
-                  onClick={() => void sendQuestion(prompt)}
+                  className="btn btn-primary btn-sm"
+                  onClick={onRequestImport}
                 >
-                  {prompt}
+                  Import Invoice
                 </button>
-              ))}
+              )}
             </div>
-          </div>
+          ) : workspaceState === 'no_valid_invoices' ? (
+            <div className="chat-empty chat-system-card">
+              <AssistantAvatar expression="concerned" size={30} />
+              <h4 className="chat-empty-title">No valid invoices to analyze</h4>
+              <p className="chat-empty-desc">
+                {workspaceMeta?.rejectedCount ?? 0} rejected and {workspaceMeta?.duplicateCount ?? 0} duplicate invoices are currently excluded.
+              </p>
+              <div className="chat-system-actions">
+                {onShowQueueTab && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => onShowQueueTab('REJECTED')}
+                    >
+                      View Rejected
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => onShowQueueTab('NEEDS_REVIEW')}
+                    >
+                      View Review
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="chat-empty">
+              <div className="chat-welcome-head">
+                <AssistantAvatar expression="neutral" size={28} />
+                <p className="chat-welcome-line">
+                  {workspaceMeta
+                    ? `Ask anything about your ${workspaceMeta.validCount} ${workspaceMeta.validCount === 1 ? 'invoice' : 'invoices'}`
+                    : 'Ask anything about your invoices'}
+                </p>
+              </div>
+              <div className="chat-starters" role="group" aria-label="Suggested questions">
+                {starterPrompts.map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    className="chat-starter-btn"
+                    onClick={() => void sendQuestion(prompt)}
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )
         ) : (
           <div className="chat-messages">
             {messages.map((msg) => (
@@ -186,28 +387,9 @@ export const AskPanel: React.FC<AskPanelProps> = ({ isActive, onSelectDocId }) =
                 key={msg.id}
                 className={`chat-msg ${msg.role === 'user' ? 'user' : 'assistant'}${msg.error ? ' error' : ''}${msg.complete === false && !msg.error ? ' incomplete' : ''}`}
               >
-                {msg.role === 'assistant' && msg.loaderStatus && (
-                  <div className={`chat-msg-loader${msg.content ? ' has-content' : ''}`}>
-                    <LatticeLoader
-                      status={msg.loaderStatus}
-                      grid={3}
-                      pattern="orbit"
-                      shape="square"
-                      cellSize={5}
-                      gap={2}
-                      fontSize={13}
-                      glow={false}
-                      showTimer
-                      label="Thinking"
-                      doneLabel="Done in"
-                      errorLabel={msg.complete === false ? 'Stopped after' : 'Failed after'}
-                      doneColor="var(--ok-fg)"
-                      errorColor={msg.complete === false ? 'var(--warn-fg)' : 'var(--err-fg)'}
-                    />
-                  </div>
-                )}
+                {msg.role === 'assistant' && renderSystemHeader(msg)}
 
-                {msg.content && (
+                {msg.content && msg.kind !== 'indexing' && (
                   <div className="chat-msg-text">
                     {msg.role === 'assistant' && !msg.error ? (
                       <ReactMarkdown
@@ -223,6 +405,66 @@ export const AskPanel: React.FC<AskPanelProps> = ({ isActive, onSelectDocId }) =
                     ) : (
                       msg.content
                     )}
+                  </div>
+                )}
+
+                {msg.role === 'assistant' && msg.kind === 'error' && msg.questionText && (
+                  <div className="chat-system-actions">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm chat-retry-btn"
+                      disabled={isLoading}
+                      onClick={() => void sendQuestion(msg.questionText!)}
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+
+                {msg.role === 'assistant' && (msg.kind === 'off_topic' || msg.kind === 'no_results') && (
+                  <div className="chat-inline-starters" role="group" aria-label="Try asking">
+                    {starterPrompts.slice(0, 2).map((prompt) => (
+                      <button
+                        key={prompt}
+                        type="button"
+                        className="chat-starter-chip"
+                        disabled={isLoading}
+                        onClick={() => void sendQuestion(prompt)}
+                      >
+                        {prompt}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {msg.role === 'assistant' && msg.kind === 'no_valid_invoices' && onShowQueueTab && (
+                  <div className="chat-system-actions">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => onShowQueueTab('REJECTED')}
+                    >
+                      View Rejected
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => onShowQueueTab('NEEDS_REVIEW')}
+                    >
+                      View Review
+                    </button>
+                  </div>
+                )}
+
+                {msg.role === 'assistant' && msg.kind === 'empty_workspace' && onRequestImport && (
+                  <div className="chat-system-actions">
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={onRequestImport}
+                    >
+                      Import Invoice
+                    </button>
                   </div>
                 )}
 
@@ -272,20 +514,36 @@ export const AskPanel: React.FC<AskPanelProps> = ({ isActive, onSelectDocId }) =
           void sendQuestion(input);
         }}
       >
-        <input
-          ref={inputRef}
-          type="text"
-          className="chat-input"
-          placeholder="Ask a question about your invoices..."
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          disabled={isLoading}
-          aria-label="Question about invoices"
-        />
+        <div className="chat-input-wrap">
+          <textarea
+            ref={inputRef}
+            rows={1}
+            className="chat-input chat-textarea"
+            placeholder={isEmptyWorkspace ? 'Import an invoice to start asking' : 'Ask a question about your invoices...'}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                void sendQuestion(input);
+              }
+            }}
+            disabled={isLoading || isEmptyWorkspace}
+            aria-label="Question about invoices"
+          />
+          {charState.showCounter && (
+            <span
+              className={`chat-char-count${charState.isOverLimit ? ' over' : ''}`}
+              aria-live="polite"
+            >
+              {charState.length}/{MAX_QUESTION_CHARS}
+            </span>
+          )}
+        </div>
         <button
           type="submit"
           className="btn btn-primary btn-sm"
-          disabled={isLoading || !input.trim()}
+          disabled={isLoading || isEmptyWorkspace || !input.trim() || charState.isOverLimit}
         >
           Ask
         </button>

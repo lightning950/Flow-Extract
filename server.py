@@ -107,14 +107,16 @@ def chat_with_invoices(body: ChatRequest):
         return invoice_chat.ask_invoices(body.message, history=body.history)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    except RateLimitError:
-        return JSONResponse(
-            status_code=429,
-            content={"error": "rate_limited", "retry_after": 15, "detail": "Gemini rate limit reached. Please wait and retry."},
-            headers={"Retry-After": "15"},
-        )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Chat failed: {e}")
+    except Exception:
+        return {
+            "kind": "error",
+            "error_code": "server_error",
+            "answer": "Could not process your request right now. Please click Retry.",
+            "tool_calls": [],
+            "sources": [],
+            "rows": [],
+            "complete": False,
+        }
 
 
 @app.get("/api/metrics")

@@ -15,11 +15,38 @@ from google.genai import types
 
 import analytics
 import extract
+import rag
 from ui_logic import filter_valid_results, load_results
 
 logger = logging.getLogger(__name__)
 
 MAX_TOOL_TURNS = 8
+MAX_QUESTION_CHARS = 1000
+
+_GREETING_REPLIES = {
+    "hi": "Hello. Ask anything about your imported invoices, such as total spend by category or which invoices need review.",
+    "hello": "Hello. Ask anything about your imported invoices, such as total spend by category or which invoices need review.",
+    "hey": "Hello. Ask anything about your imported invoices, such as total spend by category or which invoices need review.",
+    "hiya": "Hello. Ask anything about your imported invoices, such as total spend by category or which invoices need review.",
+    "good morning": "Good morning. Ask anything about your imported invoices, such as spend totals or review exceptions.",
+    "good afternoon": "Good afternoon. Ask anything about your imported invoices, such as spend totals or review exceptions.",
+    "good evening": "Good evening. Ask anything about your imported invoices, such as spend totals or review exceptions.",
+    "thanks": "You're welcome. Ask anytime if you need spend totals, tax breakdowns, or exception checks.",
+    "thank you": "You're welcome. Ask anytime if you need spend totals, tax breakdowns, or exception checks.",
+    "thx": "You're welcome. Ask anytime if you need spend totals, tax breakdowns, or exception checks.",
+    "ty": "You're welcome. Ask anytime if you need spend totals, tax breakdowns, or exception checks.",
+    "cheers": "You're welcome. Ask anytime if you need spend totals, tax breakdowns, or exception checks.",
+}
+
+_INVOICE_KEYWORDS = {
+    "invoice", "invoices", "bill", "bills", "receipt", "receipts", "vendor", "vendors",
+    "gst", "gstin", "cgst", "sgst", "igst", "tax", "taxes", "subtotal", "total", "totals",
+    "spend", "spent", "amount", "amounts", "discount", "discounts", "category", "categories",
+    "gl", "review", "duplicate", "duplicates", "reject", "rejected", "approved", "doc-",
+    "currency", "inr", "usd", "myr", "hsn", "sku", "line", "item", "items", "payment",
+    "billing", "buyer", "address", "supply", "discrepancy", "mismatch", "exception", "exceptions",
+    "late", "fee", "fees", "terms", "date", "month", "year", "clicktech", "cocoblu", "shivraj",
+}
 
 CHAT_SYSTEM_PROMPT = """You are an Accounts Payable (AP) analyst assistant for FlowExtract.
 
@@ -35,6 +62,7 @@ Tool selection rules:
 - Use check_line_item_totals() to check whether any invoice has a discrepancy between the sum of its line items and its subtotal/total.
 - Invoice numbers, HSN codes, SKUs, buyer names, and exact strings MUST go to find_text_exact (exhaustive match).
 - Use search_invoice_text ONLY for open-ended content questions (late fees, payment terms, what an invoice says about something).
+- Off-topic rule: If the user's question is NOT about the imported invoices, vendors, taxes, line items, or AP review data, reply with ONE short sentence stating that this tool only answers questions about the imported invoices, and give 2 example questions. Do NOT call any tools and do NOT answer general-knowledge questions.
 - For multi-part questions, call all independent tools in parallel in a single turn to minimize round-trips.
 - Always cite Document IDs (e.g. DOC-0001) when referring to specific invoices, and when a list tool returns a count, state the count in your answer.
 - When returning a list of invoices, keep your text summary brief (the UI automatically renders the full structured table of matching invoices below your answer).
@@ -205,16 +233,159 @@ def _run_single_tool(fn_name: str, fn_args: dict[str, Any]) -> tuple[Any, float]
     return result_obj, duration_ms
 
 
+def _canned_greeting_reply(q: str) -> str | None:
+    norm = re.sub(r"[^a-z\s]", "", q.lower()).strip()
+    norm = re.sub(r"\s+", " ", norm)
+    return _GREETING_REPLIES.get(norm)
+
+
+def _is_off_topic_response(question: str, answer: str, tool_calls_log: list[dict[str, Any]]) -> bool:
+    if tool_calls_log:
+        return False
+    ans_lower = (answer or "").lower()
+    if "only answers questions about" in ans_lower or "imported invoices" in ans_lower:
+        return True
+    tokens = set(re.findall(r"[a-z0-9-]+", question.lower()))
+    if any(kw in tokens or kw in question.lower() for kw in _INVOICE_KEYWORDS):
+        return False
+    return True
+
+
+def _tools_returned_no_results(tool_calls_log: list[dict[str, Any]], tool_outputs_log: list[Any]) -> bool:
+    if not tool_calls_log:
+        return False
+    for tc, out in zip(tool_calls_log, tool_outputs_log):
+        if not isinstance(out, dict):
+            continue
+        name = tc.get("name")
+        if name == "check_line_item_totals":
+            if out.get("checked_count", 0) > 0:
+                return False
+        elif name == "get_tax_breakdown":
+            if (out.get("summary") or {}).get("document_count", 0) > 0:
+                return False
+        elif name == "get_spend_summary":
+            if out.get("groups"):
+                return False
+        elif name == "get_tax_summary":
+            if out.get("currencies"):
+                return False
+        elif name == "search_invoice_text":
+            if out.get("count", 0) > 0 or out.get("chunks"):
+                return False
+        else:
+            if out.get("count", 0) > 0 or out.get("invoices") or out.get("matches"):
+                return False
+    return True
+
+
+def _format_no_results_message(tool_calls_log: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for tc in tool_calls_log:
+        args = tc.get("args") or {}
+        arg_str = ", ".join(f"{k}={v!r}" for k, v in args.items() if v is not None)
+        parts.append(f"{tc.get('name')}({arg_str})")
+    searched = "; ".join(parts) if parts else "the current filters"
+    return (
+        f"No matching invoices were found for {searched}. "
+        "Try a broader filter, fewer constraints, or check spelling."
+    )
+
+
+def _classify_error_message(exc: Exception) -> tuple[str, str]:
+    """Return (error_code, short user-facing cause + action) without stack traces."""
+    msg = str(exc)
+    low = msg.lower()
+    if isinstance(exc, extract.RateLimitError) or "429" in low or "rate limit" in low or "resource_exhausted" in low:
+        return "rate_limited", "Gemini rate limit reached. Wait about 15 seconds and click Retry."
+    if "api_key" in low or "gemini_api_key" in low or "google_api_key" in low or "missing" in low and "key" in low:
+        return "missing_api_key", "GEMINI_API_KEY is not configured. Add it to .env and restart the server."
+    if "timeout" in low or "timed out" in low:
+        return "timeout", "The model request timed out. Click Retry or try a shorter question."
+    return "model_unavailable", "The AI model is temporarily unavailable. Wait a moment and click Retry."
+
+
 def ask_invoices(message: str, history: list[dict[str, str]] | None = None) -> dict[str, Any]:
     """
     Execute a multi-turn Gemini tool-calling conversation over deterministic AP analytics and RAG.
-    Returns {answer, tool_calls: [{name, args}], sources: [doc_ids], rows, complete, total_ms, timings}.
+    Returns {kind, answer, tool_calls, sources, rows, complete, total_ms, timings, ...}.
     """
     q = (message or "").strip()
     if not q:
         raise ValueError("Question cannot be empty.")
+    if len(q) > MAX_QUESTION_CHARS:
+        raise ValueError(f"Question is too long ({MAX_QUESTION_CHARS} character maximum). Please shorten it.")
 
     overall_t0 = time.perf_counter()
+
+    def _elapsed_ms() -> float:
+        return round((time.perf_counter() - overall_t0) * 1000, 1)
+
+    # 1 & 2. Workspace state checks (no Gemini call needed)
+    all_results = load_results()
+    if not all_results:
+        return {
+            "kind": "empty_workspace",
+            "answer": "No invoices have been imported yet. Import PDF or image invoices to start asking questions.",
+            "tool_calls": [],
+            "sources": [],
+            "rows": [],
+            "complete": True,
+            "total_ms": _elapsed_ms(),
+            "timings": [],
+        }
+
+    valid_results = filter_valid_results(all_results)
+    if not valid_results:
+        rejected_count = sum(1 for _, _, r in all_results if getattr(r, "rejected", False))
+        duplicate_count = len(all_results) - rejected_count
+        return {
+            "kind": "no_valid_invoices",
+            "counts": {"rejected": rejected_count, "duplicates": duplicate_count},
+            "answer": (
+                f"All {len(all_results)} imported invoices are currently excluded from analysis "
+                f"({rejected_count} rejected, {duplicate_count} duplicate). Restore or review them to ask questions."
+            ),
+            "tool_calls": [],
+            "sources": [],
+            "rows": [],
+            "complete": True,
+            "total_ms": _elapsed_ms(),
+            "timings": [],
+        }
+
+    # 3. RAG index still building
+    idx_status = rag.get_index_status()
+    if idx_status.get("in_progress"):
+        done = idx_status.get("done", 0)
+        total = idx_status.get("total", len(valid_results))
+        return {
+            "kind": "indexing",
+            "done": done,
+            "total": total,
+            "answer": f"Indexing {total} invoices ({done}/{total} ready). Your question is queued and will run automatically.",
+            "tool_calls": [],
+            "sources": [],
+            "rows": [],
+            "complete": True,
+            "total_ms": _elapsed_ms(),
+            "timings": [],
+        }
+
+    # 4. Plain greetings & thanks (no model call)
+    canned = _canned_greeting_reply(q)
+    if canned is not None:
+        return {
+            "kind": "greeting",
+            "answer": canned,
+            "tool_calls": [],
+            "sources": [],
+            "rows": [],
+            "complete": True,
+            "total_ms": _elapsed_ms(),
+            "timings": [],
+        }
+
     timings: list[dict[str, Any]] = []
 
     contents: list[Any] = []
@@ -237,57 +408,87 @@ def ask_invoices(message: str, history: list[dict[str, str]] | None = None) -> d
     tool_calls_log: list[dict[str, Any]] = []
     tool_outputs_log: list[Any] = []
 
-    for turn_idx in range(1, MAX_TOOL_TURNS + 1):
-        m_t0 = time.perf_counter()
-        response = _call_model_turn(contents, config)
-        m_ms = round((time.perf_counter() - m_t0) * 1000, 1)
-        timings.append({"step": f"model_turn_{turn_idx}", "duration_ms": m_ms})
-        logger.info("ask_invoices model_turn_%d took %.1fms", turn_idx, m_ms)
+    try:
+        for turn_idx in range(1, MAX_TOOL_TURNS + 1):
+            m_t0 = time.perf_counter()
+            response = _call_model_turn(contents, config)
+            m_ms = round((time.perf_counter() - m_t0) * 1000, 1)
+            timings.append({"step": f"model_turn_{turn_idx}", "duration_ms": m_ms})
+            logger.info("ask_invoices model_turn_%d took %.1fms", turn_idx, m_ms)
 
-        candidates = getattr(response, "candidates", None) or []
-        if not candidates:
-            break
+            candidates = getattr(response, "candidates", None) or []
+            if not candidates:
+                break
 
-        model_content = candidates[0].content
-        contents.append(model_content)
+            model_content = candidates[0].content
+            contents.append(model_content)
 
-        fn_calls = [p.function_call for p in (model_content.parts or []) if getattr(p, "function_call", None)]
-        if not fn_calls:
-            answer_text = (getattr(response, "text", None) or "").strip()
-            if not answer_text:
-                answer_text = "No matching invoice data was found for that question."
-            total_ms = round((time.perf_counter() - overall_t0) * 1000, 1)
-            logger.info("ask_invoices completed in %.1fms (%d tool calls)", total_ms, len(tool_calls_log))
-            return {
-                "answer": answer_text,
-                "tool_calls": tool_calls_log,
-                "sources": _extract_cited_doc_ids(answer_text),
-                "rows": _build_structured_rows(tool_calls_log, tool_outputs_log),
-                "complete": True,
-                "total_ms": total_ms,
-                "timings": timings,
-            }
+            fn_calls = [p.function_call for p in (model_content.parts or []) if getattr(p, "function_call", None)]
+            if not fn_calls:
+                answer_text = (getattr(response, "text", None) or "").strip()
+                if _tools_returned_no_results(tool_calls_log, tool_outputs_log):
+                    kind = "no_results"
+                    if not answer_text:
+                        answer_text = _format_no_results_message(tool_calls_log)
+                elif _is_off_topic_response(q, answer_text, tool_calls_log):
+                    kind = "off_topic"
+                    if not answer_text:
+                        answer_text = (
+                            "I only answer questions about your imported invoices. "
+                            "Try asking: 'Total spend by category' or 'Which invoices still need review?'"
+                        )
+                else:
+                    kind = "answer"
+                    if not answer_text:
+                        answer_text = "No matching invoice data was found for that question."
 
-        parsed_calls = [(fc.name, dict(fc.args) if fc.args else {}) for fc in fn_calls]
-        if len(parsed_calls) == 1:
-            fn_name, fn_args = parsed_calls[0]
-            results_with_timing = [_run_single_tool(fn_name, fn_args)]
-        else:
-            with ThreadPoolExecutor(max_workers=min(len(parsed_calls), 6)) as pool:
-                futures = [pool.submit(_run_single_tool, name, args) for name, args in parsed_calls]
-                results_with_timing = [f.result() for f in futures]
+                total_ms = _elapsed_ms()
+                logger.info("ask_invoices completed (%s) in %.1fms (%d tool calls)", kind, total_ms, len(tool_calls_log))
+                return {
+                    "kind": kind,
+                    "answer": answer_text,
+                    "tool_calls": tool_calls_log,
+                    "sources": _extract_cited_doc_ids(answer_text),
+                    "rows": _build_structured_rows(tool_calls_log, tool_outputs_log) if kind == "answer" else [],
+                    "complete": True,
+                    "total_ms": total_ms,
+                    "timings": timings,
+                }
 
-        response_parts: list[types.Part] = []
-        for (fn_name, fn_args), (result_obj, t_ms) in zip(parsed_calls, results_with_timing):
-            tool_calls_log.append({"name": fn_name, "args": fn_args})
-            tool_outputs_log.append(result_obj)
-            timings.append({"step": f"tool:{fn_name}", "duration_ms": t_ms})
-            logger.info("ask_invoices tool:%s took %.1fms", fn_name, t_ms)
-            response_parts.append(
-                types.Part.from_function_response(name=fn_name, response={"result": result_obj})
-            )
+            parsed_calls = [(fc.name, dict(fc.args) if fc.args else {}) for fc in fn_calls]
+            if len(parsed_calls) == 1:
+                fn_name, fn_args = parsed_calls[0]
+                results_with_timing = [_run_single_tool(fn_name, fn_args)]
+            else:
+                with ThreadPoolExecutor(max_workers=min(len(parsed_calls), 6)) as pool:
+                    futures = [pool.submit(_run_single_tool, name, args) for name, args in parsed_calls]
+                    results_with_timing = [f.result() for f in futures]
 
-        contents.append(types.Content(role="user", parts=response_parts))
+            response_parts: list[types.Part] = []
+            for (fn_name, fn_args), (result_obj, t_ms) in zip(parsed_calls, results_with_timing):
+                tool_calls_log.append({"name": fn_name, "args": fn_args})
+                tool_outputs_log.append(result_obj)
+                timings.append({"step": f"tool:{fn_name}", "duration_ms": t_ms})
+                logger.info("ask_invoices tool:%s took %.1fms", fn_name, t_ms)
+                response_parts.append(
+                    types.Part.from_function_response(name=fn_name, response={"result": result_obj})
+                )
+
+            contents.append(types.Content(role="user", parts=response_parts))
+    except Exception as exc:
+        err_code, err_msg = _classify_error_message(exc)
+        logger.warning("ask_invoices error (%s): %s", err_code, exc)
+        return {
+            "kind": "error",
+            "error_code": err_code,
+            "answer": err_msg,
+            "tool_calls": tool_calls_log,
+            "sources": [],
+            "rows": [],
+            "complete": False,
+            "total_ms": _elapsed_ms(),
+            "timings": timings,
+        }
 
     # Tool-call cap reached: make one final model call with tools disabled to summarize
     # what was gathered so far and explicitly state which parts remain unanswered.
@@ -328,9 +529,10 @@ def ask_invoices(message: str, history: list[dict[str, str]] | None = None) -> d
             "I reached the tool-call limit before completing all parts of your question."
         )
 
-    total_ms = round((time.perf_counter() - overall_t0) * 1000, 1)
+    total_ms = _elapsed_ms()
     logger.info("ask_invoices stopped at cap in %.1fms (%d tool calls)", total_ms, len(tool_calls_log))
     return {
+        "kind": "answer",
         "answer": summary_text,
         "tool_calls": tool_calls_log,
         "sources": _extract_cited_doc_ids(summary_text),

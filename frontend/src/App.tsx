@@ -118,6 +118,22 @@ export function App() {
     return effectiveIds.indexOf(selectedId);
   }, [effectiveIds, selectedId]);
 
+  const askWorkspaceMeta = useMemo(() => {
+    const rejectedCount = invoices.filter((i) => i.rejected).length;
+    const duplicateCount = invoices.filter((i) => !i.rejected && i.is_duplicate).length;
+    const valid = invoices.filter((i) => !i.rejected && !i.is_duplicate);
+    const categories = Array.from(new Set(valid.map((i) => i.gl_category || 'Other')));
+    const vendors = Array.from(new Set(valid.map((i) => i.vendor_name).filter(Boolean)));
+    return {
+      totalInvoices: invoices.length,
+      validCount: valid.length,
+      rejectedCount,
+      duplicateCount,
+      categories,
+      vendors,
+    };
+  }, [invoices]);
+
   const handleNextDoc = useCallback(() => {
     if (currentIndex >= 0 && currentIndex < effectiveIds.length - 1) {
       setSelectedId(effectiveIds[currentIndex + 1]);
@@ -656,6 +672,9 @@ export function App() {
             onSaveToast={() => showToast('Changes saved')}
             onSelectInvoice={(id) => setSelectedId(id)}
             onSelectDocId={handleSelectDocId}
+            askWorkspaceMeta={askWorkspaceMeta}
+            onRequestImport={() => firstVisitFileInputRef.current?.click()}
+            onShowQueueTab={(f) => setFilter(f)}
           />
         </div>
             </>
