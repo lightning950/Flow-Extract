@@ -12,12 +12,15 @@ Exposes REST APIs for:
 from __future__ import annotations
 
 from collections import OrderedDict
+import hashlib
 import io
 import json
+import logging
 import os
 import re
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -59,14 +62,62 @@ app = FastAPI(
     version="2.0.0",
 )
 
-# Enable CORS for Vite / React local frontend
+def _allowed_origins() -> list[str]:
+    raw = os.environ.get("ALLOWED_ORIGINS", "").strip()
+    if raw:
+        return [o.strip() for o in raw.split(",") if o.strip()]
+    return [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:3000",
+        "http://localhost:8000",
+    ]
+
+
+# Enable CORS for configured origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000", "http://127.0.0.1:5173", "*"],
+    allow_origins=_allowed_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+_req_logger = logging.getLogger("flowextract.http")
+
+
+@app.middleware("http")
+async def security_and_logging_middleware(request: Request, call_next):
+    req_id = uuid.uuid4().hex[:12]
+    t0 = time.perf_counter()
+    resp = await call_next(request)
+    dur_ms = round((time.perf_counter() - t0) * 1000, 1)
+
+    resp.headers.setdefault("X-Request-ID", req_id)
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    resp.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+
+    path = request.url.path
+    if path.startswith("/assets/"):
+        resp.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+
+    if path.startswith("/api/") and path != "/api/health":
+        ws_cookie = request.cookies.get("flowextract_ws", "")
+        ws_hash = hashlib.sha256(ws_cookie.encode("utf-8")).hexdigest()[:12] if ws_cookie else "anon"
+        _req_logger.info(
+            json.dumps({
+                "event": "http_request",
+                "request_id": req_id,
+                "workspace_hash": ws_hash,
+                "method": request.method,
+                "path": path,
+                "status": resp.status_code,
+                "duration_ms": dur_ms,
+            })
+        )
+    return resp
 
 
 _DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent / "output"
@@ -120,9 +171,38 @@ def _ensure_rag_index_on_startup():
     threading.Thread(target=_retention_loop, name="workspace-retention", daemon=True).start()
 
 
-@app.get("/api/health")
+@app.on_event("shutdown")
+def _shutdown_worker_pool():
+    try:
+        invoice_jobs.worker_pool.stop()
+    except Exception:
+        pass
+
+
+@app.api_route("/api/health", methods=["GET", "HEAD"])
 def health_check():
+    """Constant-time liveness endpoint with zero DB, Gemini, or secret I/O."""
     return {"status": "ok", "service": "FlowExtract API"}
+
+
+@app.get("/api/ready")
+def readiness_check():
+    """Verify DB reachability and Gemini API key presence."""
+    has_key = bool(os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY"))
+    db_ok = True
+    db_err = None
+    if is_postgres_backend():
+        try:
+            get_repos().usage.global_db_bytes()
+        except Exception as exc:
+            db_ok = False
+            db_err = type(exc).__name__
+    if not has_key or not db_ok:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "not_ready", "db_ok": db_ok, "has_api_key": has_key, "db_error": db_err},
+        )
+    return {"status": "ready", "db_ok": True, "has_api_key": True}
 
 
 class ChatRequest(BaseModel):
@@ -179,11 +259,46 @@ def retry_workspace_job(job_id: str, workspace_id: str = Depends(get_workspace))
     return {"id": job.id, "invoice_id": job.invoice_id, "status": job.status}
 
 
+def _client_ip_from_request(request: Optional[Request]) -> str:
+    if request is None:
+        return "local"
+    fwd = request.headers.get("x-forwarded-for")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
 @app.post("/api/chat")
-def chat_with_invoices(body: ChatRequest, workspace_id: str = Depends(get_workspace)):
+def chat_with_invoices(
+    body: ChatRequest,
+    workspace_id: str = Depends(get_workspace),
+    request: Request = None,
+):
     """Answer AP analysis questions using deterministic analytics tools and RAG retrieval."""
     repos = get_repos()
     day = invoice_jobs.today_utc_str()
+    ip_err = invoice_jobs.check_and_increment_ip_limit(_client_ip_from_request(request), "chat") if request is not None else None
+    if ip_err:
+        return {
+            "kind": "error",
+            "error_code": "rate_limited",
+            "answer": ip_err,
+            "tool_calls": [],
+            "sources": [],
+            "rows": [],
+            "complete": False,
+        }
+    budget_err = invoice_jobs.check_global_gemini_budget()
+    if budget_err:
+        return {
+            "kind": "error",
+            "error_code": "rate_limited",
+            "answer": budget_err,
+            "tool_calls": [],
+            "sources": [],
+            "rows": [],
+            "complete": False,
+        }
     if repos.usage.get_count(day, f"ws:{workspace_id}", "chat") >= invoice_jobs.WORKSPACE_DAILY_CHAT_LIMIT:
         return {
             "kind": "error",
@@ -216,9 +331,33 @@ def chat_with_invoices(body: ChatRequest, workspace_id: str = Depends(get_worksp
 
 
 @app.post("/api/chat/stream")
-def chat_with_invoices_stream(body: ChatRequest, workspace_id: str = Depends(get_workspace)):
+def chat_with_invoices_stream(
+    body: ChatRequest,
+    workspace_id: str = Depends(get_workspace),
+    request: Request = None,
+):
     """Stream Arc's response over SSE: status -> data (rows/report) -> delta -> final."""
     import queue as _queue
+
+    repos = get_repos()
+    day = invoice_jobs.today_utc_str()
+    pre_err = (
+        (invoice_jobs.check_and_increment_ip_limit(_client_ip_from_request(request), "chat") if request is not None else None)
+        or invoice_jobs.check_global_gemini_budget()
+        or (
+            "I've reached today's question limit for this workspace. Please try again tomorrow."
+            if repos.usage.get_count(day, f"ws:{workspace_id}", "chat") >= invoice_jobs.WORKSPACE_DAILY_CHAT_LIMIT
+            else None
+        )
+    )
+    if pre_err:
+        def _err_gen():
+            yield f"event: final\ndata: {json.dumps({'type': 'final', 'kind': 'error', 'error_code': 'rate_limited', 'answer': pre_err, 'complete': False, 'sources': [], 'tool_calls': []})}\n\n"
+        return StreamingResponse(
+            _err_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     q_events: _queue.Queue[tuple[str, dict[str, Any]] | None] = _queue.Queue()
 
@@ -774,6 +913,7 @@ def upload_invoice(
     file: UploadFile = File(...),
     workspace_id: str = Depends(get_workspace),
     response: Response = None,
+    request: Request = None,
 ):
     """
     Accepts an uploaded invoice file (.pdf, .png, .jpg, .jpeg, .webp, .eml).
@@ -781,6 +921,11 @@ def upload_invoice(
     creates queued invoice row, enqueues durable job, and returns HTTP 202.
     In sync/files mode: runs synchronous extraction and returns the audited invoice.
     """
+    if request is not None:
+        ip_err = invoice_jobs.check_and_increment_ip_limit(_client_ip_from_request(request), "upload")
+        if ip_err:
+            raise HTTPException(status_code=429, detail=ip_err)
+
     if _is_async_extraction():
         try:
             orig_name = Path(file.filename or "upload.pdf").name
@@ -1553,11 +1698,27 @@ def download_export_excel(workspace_id: str = Depends(get_workspace)):
     return export_excel(None, workspace_id=workspace_id)
 
 
-# Mount pre-built React frontend if present
+# Mount pre-built React frontend if present (assets long-cached; index.html no-cache; never shadow /api)
 FRONTEND_DIST = Path(__file__).parent / "frontend" / "dist"
 if FRONTEND_DIST.exists():
     from fastapi.staticfiles import StaticFiles
-    app.mount("/", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="static")
+
+    assets_dir = FRONTEND_DIST / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/{full_path:path}")
+    def serve_spa(full_path: str):
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not Found")
+        if full_path:
+            candidate = (FRONTEND_DIST / full_path).resolve()
+            if candidate.is_file() and FRONTEND_DIST.resolve() in candidate.parents:
+                return FileResponse(candidate)
+        return FileResponse(
+            FRONTEND_DIST / "index.html",
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
 
 
 if __name__ == "__main__":

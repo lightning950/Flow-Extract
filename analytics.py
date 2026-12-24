@@ -530,6 +530,14 @@ def find_invoices(
     }
 
 
+def _wrap_untrusted_text(text: str, max_chars: int = 500) -> str:
+    """Wrap raw invoice text as untrusted data and strip any delimiter breakout attempts."""
+    cleaned = (text or "").replace("<untrusted_invoice_data>", "").replace("</untrusted_invoice_data>", "")
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars] + "..."
+    return f"<untrusted_invoice_data>{cleaned}</untrusted_invoice_data>"
+
+
 def find_text_exact(term: str) -> dict[str, Any]:
     """
     Exhaustive case-insensitive substring search over the cached raw extracted text of every valid
@@ -553,7 +561,7 @@ def find_text_exact(term: str) -> dict[str, Any]:
         if idx >= 0:
             start = max(0, idx - 60)
             end = min(len(raw_text), idx + len(needle) + 80)
-            snippet = raw_text[start:end].replace("\n", " ").strip()
+            snippet = _wrap_untrusted_text(raw_text[start:end].replace("\n", " ").strip())
             matches.append({
                 "document_id": _doc_id_for(jp, res),
                 "invoice_id": jp.stem,
@@ -570,9 +578,15 @@ def search_invoice_text(query: str, k: int = DEFAULT_SEARCH_K) -> dict[str, Any]
     """
     if is_postgres_backend():
         hits = rag.search_invoice_text_with_embedder(get_workspace_context(), query=query, k=k)
-        return {"query": query, "count": len(hits), "chunks": hits}
-    hits = rag.search_invoice_text(query=query, k=k)
-    return {"query": query, "count": len(hits), "chunks": hits}
+    else:
+        hits = rag.search_invoice_text(query=query, k=k)
+    wrapped = []
+    for h in hits:
+        item = dict(h)
+        if "text" in item:
+            item["text"] = _wrap_untrusted_text(str(item["text"]), max_chars=800)
+        wrapped.append(item)
+    return {"query": query, "count": len(wrapped), "chunks": wrapped}
 
 
 def _month_range(start_ym: str, end_ym: str) -> list[str]:

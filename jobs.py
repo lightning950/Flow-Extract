@@ -24,7 +24,66 @@ MAX_PDF_PAGES = 10
 GLOBAL_DB_CAP_BYTES = int(os.environ.get("GLOBAL_DB_CAP_MB", "700")) * 1024 * 1024
 DAILY_GEMINI_BUDGET = int(os.environ.get("DAILY_GEMINI_BUDGET", "500"))
 WORKSPACE_DAILY_CHAT_LIMIT = int(os.environ.get("WORKSPACE_DAILY_CHAT_LIMIT", "100"))
+IP_UPLOADS_PER_MIN = int(os.environ.get("IP_UPLOADS_PER_MIN", "20"))
+IP_UPLOADS_PER_DAY = int(os.environ.get("IP_UPLOADS_PER_DAY", "60"))
+IP_CHAT_PER_MIN = int(os.environ.get("IP_CHAT_PER_MIN", "20"))
+IP_CHAT_PER_DAY = int(os.environ.get("IP_CHAT_PER_DAY", "120"))
 MAX_JOB_ATTEMPTS = 3
+
+
+def validate_magic_bytes(data: bytes, ext: str) -> Optional[str]:
+    """Verify uploaded file header bytes match the declared extension."""
+    e = (ext or "").lower()
+    if e == ".pdf":
+        if not data.startswith(b"%PDF-"):
+            return "File does not look like a valid PDF (bad magic bytes)."
+    elif e == ".png":
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "File does not look like a valid PNG image."
+    elif e in {".jpg", ".jpeg"}:
+        if not data.startswith(b"\xff\xd8\xff"):
+            return "File does not look like a valid JPEG image."
+    elif e == ".webp":
+        if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+            return "File does not look like a valid WEBP image."
+    elif e == ".eml":
+        if b"\x00" in data[:1024]:
+            return "Email file contains invalid binary bytes."
+    return None
+
+
+def check_global_gemini_budget() -> Optional[str]:
+    """Return an Arc-voiced limit message if the global daily Gemini budget is exhausted."""
+    repos = get_repos()
+    day = today_utc_str()
+    if repos.usage.get_count(day, "global", "gemini_calls") >= DAILY_GEMINI_BUDGET:
+        return "I've reached today's Gemini processing budget. Browsing existing invoices still works — please try again tomorrow."
+    return None
+
+
+def check_and_increment_ip_limit(client_ip: str, action: str) -> Optional[str]:
+    """Enforce per-IP per-minute and daily limits persisted in usage_counters."""
+    ip_norm = (client_ip or "unknown").strip()
+    ip_hash = hashlib.sha256(ip_norm.encode("utf-8")).hexdigest()[:16]
+    now = datetime.now(timezone.utc)
+    day = now.strftime("%Y-%m-%d")
+    minute_bucket = now.strftime("%H%M")
+    repos = get_repos()
+
+    per_min = IP_UPLOADS_PER_MIN if action == "upload" else IP_CHAT_PER_MIN
+    per_day = IP_UPLOADS_PER_DAY if action == "upload" else IP_CHAT_PER_DAY
+
+    min_count = repos.usage.get_count(day, f"ip_min:{ip_hash}:{minute_bucket}", action)
+    if min_count >= per_min:
+        return "Too many requests from your connection right now. Please wait a minute and try again."
+
+    day_count = repos.usage.get_count(day, f"ip_day:{ip_hash}", action)
+    if day_count >= per_day:
+        return "Daily request limit reached for this connection. Please try again tomorrow."
+
+    repos.usage.increment(day, f"ip_min:{ip_hash}:{minute_bucket}", action, 1)
+    repos.usage.increment(day, f"ip_day:{ip_hash}", action, 1)
+    return None
 
 
 def today_utc_str() -> str:
@@ -52,6 +111,11 @@ def check_pdf_page_limit(data: bytes, file_name: str) -> Optional[str]:
 def check_upload_limits(workspace_id: str, file_size: int, file_name: str, data: bytes) -> Optional[str]:
     if file_size > MAX_FILE_BYTES:
         return f"{file_name} exceeds the 5 MB per-file limit."
+
+    ext = Path(file_name).suffix.lower()
+    magic_err = validate_magic_bytes(data, ext)
+    if magic_err:
+        return magic_err
 
     page_err = check_pdf_page_limit(data, file_name)
     if page_err:
