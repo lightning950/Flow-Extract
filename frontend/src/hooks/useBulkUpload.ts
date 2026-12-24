@@ -17,6 +17,8 @@ export function useBulkUpload(
     status: 'idle',
     total: 0,
     done: 0,
+    duplicates: 0,
+    duplicateItems: [],
     failed: 0,
     activeFiles: [],
     waitingCount: 0,

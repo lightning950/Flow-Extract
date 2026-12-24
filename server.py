@@ -799,10 +799,14 @@ def upload_invoice(
             c_hash = invoice_jobs.sha256_bytes(raw_bytes)
             existing = repos.invoices.find_by_content_hash(workspace_id, c_hash)
             if existing is not None:
+                ext_data = existing.extracted or {}
+                ext_inv = ext_data.get("invoice") if isinstance(ext_data, dict) else {}
                 return {
                     "id": existing.id,
                     "document_id": existing.document_id,
                     "status": existing.status,
+                    "vendor_name": (ext_inv or {}).get("vendor_name"),
+                    "rejected": bool(ext_data.get("rejected", False)) if isinstance(ext_data, dict) else False,
                     "duplicate_of_hash": True,
                 }
 

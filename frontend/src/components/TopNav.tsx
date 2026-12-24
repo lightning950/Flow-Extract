@@ -154,12 +154,19 @@ export const TopNav: React.FC<TopNavProps> = ({
   useEffect(() => {
     let nextText = '';
     if (bulkState.status === 'running') {
-      nextText = `Importing ${bulkState.done} of ${bulkState.total}`;
+      nextText = `Importing ${bulkState.done + bulkState.duplicates} of ${bulkState.total}`;
     } else if (bulkState.status === 'finished') {
-      nextText =
-        bulkState.failed > 0
-          ? `${bulkState.done} imported, ${bulkState.failed} failed`
-          : `${bulkState.done} imported`;
+      const parts: string[] = [];
+      if (bulkState.done > 0 || (bulkState.duplicates === 0 && bulkState.failed === 0)) {
+        parts.push(`${bulkState.done} imported`);
+      }
+      if (bulkState.duplicates > 0) {
+        parts.push(`${bulkState.duplicates} already existed`);
+      }
+      if (bulkState.failed > 0) {
+        parts.push(`${bulkState.failed} failed`);
+      }
+      nextText = parts.join(', ');
     } else if (bulkState.status === 'cancelled') {
       nextText = `${bulkState.done} imported, cancelled`;
     }
@@ -373,13 +380,13 @@ export const TopNav: React.FC<TopNavProps> = ({
         {bulkState.status === 'running' ? (
           (() => {
             const total = Math.max(bulkState.total, 1);
-            const settled = bulkState.done + bulkState.failed;
+            const settled = bulkState.done + bulkState.duplicates + bulkState.failed;
             const donePct = Math.min(100, (settled / total) * 100);
             const inFlightPct = Math.min(100, ((settled + bulkState.activeFiles.length) / total) * 100);
             return (
-              <div className="import-btn-running" title={`Importing ${bulkState.done} of ${bulkState.total}`}>
+              <div className="import-btn-running" title={`Importing ${bulkState.done + bulkState.duplicates} of ${bulkState.total}`}>
                 <span>
-                  Importing <span key={bulkState.done} className="import-count-fade">{bulkState.done}</span> / {bulkState.total}
+                  Importing <span key={bulkState.done + bulkState.duplicates} className="import-count-fade">{bulkState.done + bulkState.duplicates}</span> / {bulkState.total}
                 </span>
                 <button
                   type="button"
@@ -401,7 +408,11 @@ export const TopNav: React.FC<TopNavProps> = ({
           })()
         ) : bulkState.status === 'finished' && bulkState.failed > 0 ? (
           <div className="import-status-with-retry">
-            <span>{bulkState.done} imported · {bulkState.failed} failed</span>
+            <span>
+              {bulkState.done} imported
+              {bulkState.duplicates > 0 ? ` · ${bulkState.duplicates} existed` : ''}
+              {` · ${bulkState.failed} failed`}
+            </span>
             <button
               type="button"
               className="import-retry-btn"
@@ -421,7 +432,13 @@ export const TopNav: React.FC<TopNavProps> = ({
             <svg viewBox="0 0 16 16" aria-hidden="true">
               <path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
-            <span>{bulkState.done} imported</span>
+            <span>
+              {bulkState.done === 0 && bulkState.duplicates > 0
+                ? `${bulkState.duplicates} already imported`
+                : bulkState.duplicates > 0
+                ? `${bulkState.done} imported · ${bulkState.duplicates} existed`
+                : `${bulkState.done} imported`}
+            </span>
           </button>
         ) : bulkState.status === 'cancelled' ? (
           <button

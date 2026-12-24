@@ -539,7 +539,19 @@ export function App() {
   };
 
   const handleUploadComplete = useCallback(
-    async (result: { id: string; [key: string]: any }) => {
+    async (result: { id: string; [key: string]: any }, item?: { fileName: string }) => {
+      if (result?.duplicate_of_hash) {
+        if (result.id) {
+          setSelectedId(result.id);
+        }
+        const docLabel = result.document_id || result.id || 'an existing invoice';
+        const statusSuffix = result.rejected ? ' (Rejected)' : '';
+        const namePrefix = item?.fileName ? `${item.fileName} was already` : 'Already';
+        showToast(`${namePrefix} imported as ${docLabel}${statusSuffix}`);
+        await loadData();
+        return;
+      }
+
       if (result?.id) {
         setRecentlyFinishedIds((prev) => {
           const next = new Set(prev);
@@ -573,6 +585,12 @@ export function App() {
       showToast(bulkState.droppedNotice);
     }
   }, [bulkState.droppedNotice]);
+
+  useEffect(() => {
+    if (bulkState.status === 'finished' && bulkState.duplicates > 1) {
+      showToast(`${bulkState.duplicates} files were already imported and skipped`);
+    }
+  }, [bulkState.status, bulkState.duplicates]);
 
   // Window-wide drag and drop for files only (ignores text/image drags inside the page)
   useEffect(() => {

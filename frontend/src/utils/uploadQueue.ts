@@ -3,6 +3,7 @@ export type QueueFileStatus =
   | 'active'
   | 'waiting-to-retry'
   | 'done'
+  | 'duplicate'
   | 'failed';
 
 export type BatchStatus = 'idle' | 'running' | 'finished' | 'cancelled';
@@ -15,12 +16,27 @@ export interface QueueItem {
   reason?: string;
   attempts: number;
   resultId?: string;
+  duplicateMeta?: {
+    documentId?: string;
+    vendorName?: string;
+    rejected?: boolean;
+  };
+}
+
+export interface DuplicateItemSummary {
+  fileName: string;
+  existingId?: string;
+  documentId?: string;
+  vendorName?: string;
+  rejected?: boolean;
 }
 
 export interface BulkUploadState {
   status: BatchStatus;
   total: number;
   done: number;
+  duplicates: number;
+  duplicateItems: DuplicateItemSummary[];
   failed: number;
   activeFiles: QueueItem[];
   waitingCount: number;
@@ -100,12 +116,21 @@ export class BulkUploadQueue {
     );
     const waitingCount = clonedItems.filter((it) => it.status === 'queued').length;
     const done = clonedItems.filter((it) => it.status === 'done').length;
+    const dupItems = clonedItems.filter((it) => it.status === 'duplicate');
     const failed = clonedItems.filter((it) => it.status === 'failed').length;
 
     return {
       status: this.status,
       total: clonedItems.length,
       done,
+      duplicates: dupItems.length,
+      duplicateItems: dupItems.map((it) => ({
+        fileName: it.fileName,
+        existingId: it.resultId,
+        documentId: it.duplicateMeta?.documentId,
+        vendorName: it.duplicateMeta?.vendorName,
+        rejected: it.duplicateMeta?.rejected,
+      })),
       failed,
       activeFiles,
       waitingCount,
@@ -262,8 +287,18 @@ export class BulkUploadQueue {
       item.attempts += 1;
       try {
         const result = await this.uploadFn(item.file);
-        item.status = 'done';
-        item.resultId = result?.id;
+        if (result?.duplicate_of_hash) {
+          item.status = 'duplicate';
+          item.resultId = result?.id;
+          item.duplicateMeta = {
+            documentId: result?.document_id,
+            vendorName: result?.vendor_name,
+            rejected: Boolean(result?.rejected),
+          };
+        } else {
+          item.status = 'done';
+          item.resultId = result?.id;
+        }
         this.emit();
         if (this.onFileComplete) {
           await this.onFileComplete(result, item);

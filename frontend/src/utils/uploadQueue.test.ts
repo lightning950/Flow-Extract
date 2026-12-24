@@ -186,4 +186,49 @@ describe('BulkUploadQueue', () => {
       'Should expose waiting-to-retry state'
     );
   });
+
+  it('tracks duplicate_of_hash responses separately from new imports and failed items', async () => {
+    const completed: string[] = [];
+    const queue = new BulkUploadQueue({
+      uploadFn: async (f) => {
+        if (f.name === 'dup.pdf') {
+          return {
+            id: 'inv_1_abcd',
+            document_id: 'DOC-0001',
+            vendor_name: 'Clicktech',
+            rejected: true,
+            duplicate_of_hash: true,
+          };
+        }
+        if (f.name === 'bad.pdf') {
+          throw new Error('Unsupported');
+        }
+        return { id: f.name, document_id: 'DOC-0002' };
+      },
+      onFileComplete: (_res, item) => {
+        completed.push(`${item.fileName}:${item.status}`);
+      },
+      staggerMs: 0,
+      maxConcurrency: 2,
+    });
+
+    await queue.start([fakeFile('new.pdf'), fakeFile('dup.pdf'), fakeFile('bad.pdf')]);
+
+    const st = queue.getState();
+    assert.equal(st.status, 'finished');
+    assert.equal(st.done, 1);
+    assert.equal(st.duplicates, 1);
+    assert.equal(st.failed, 1);
+    assert.deepEqual(st.duplicateItems, [
+      {
+        fileName: 'dup.pdf',
+        existingId: 'inv_1_abcd',
+        documentId: 'DOC-0001',
+        vendorName: 'Clicktech',
+        rejected: true,
+      },
+    ]);
+    assert.ok(completed.includes('dup.pdf:duplicate'));
+    assert.ok(completed.includes('new.pdf:done'));
+  });
 });
