@@ -18,5 +18,25 @@
     "last_error": "final err",
     "locked_at": null,
     "created_at": "2026-12-24T12:39:39.732740+00:00"
+  },
+  {
+    "id": "b9e7228c-6ad4-4cdf-9934-918657dc1248",
+    "workspace_id": "ws_contract_test_a",
+    "invoice_id": "inv_j1",
+    "status": "failed",
+    "attempts": 3,
+    "last_error": "final err",
+    "locked_at": null,
+    "created_at": "2026-12-24T13:22:41.309216+00:00"
+  },
+  {
+    "id": "c5ede323-931c-4831-8a4d-29b5d1c9b158",
+    "workspace_id": "ws_contract_test_a",
+    "invoice_id": "inv_j1",
+    "status": "failed",
+    "attempts": 3,
+    "last_error": "final err",
+    "locked_at": null,
+    "created_at": "2026-12-24T13:23:16.925182+00:00"
   }
 ]

@@ -739,54 +739,109 @@ export function App() {
 
         {/* Column 2: Document & Extracted Data Detail (or First-Visit Empty State) */}
         <section className="detail" aria-label="Document">
-          {isLoadingQueue && invoices.length === 0 ? (
-            <div className="first-visit-wrap" aria-hidden="true" />
-          ) : invoices.length === 0 && bulkState.status !== 'running' && bulkState.failed === 0 ? (
-            <div className="first-visit-wrap">
-              <div className="first-visit-card">
-                <h1 className="first-visit-title">Import your first invoices</h1>
-                <p className="first-visit-body">
-                  Drop PDFs or photos of invoices here. FlowExtract reads each one, checks the tax and totals, and puts anything doubtful in Review.
-                </p>
+          {invoices.length === 0 ? (
+            <div
+              ref={detailBodyRef}
+              className={`detail-body${rightTab === 'ask' && !panelLayout.rightCollapsed ? '' : ' right-collapsed'}`}
+              id="detail-body"
+              data-view="data"
+              style={
+                {
+                  '--right-panel-w': `${
+                    rightTab === 'ask' && !panelLayout.rightCollapsed ? panelLayout.rightWidth : 0
+                  }px`,
+                } as React.CSSProperties
+              }
+            >
+              {isLoadingQueue ? (
+                <div className="first-visit-wrap" aria-hidden="true" />
+              ) : bulkState.status !== 'running' && bulkState.failed === 0 ? (
+                <div className="first-visit-wrap">
+                  <div className="first-visit-card">
+                    <h1 className="first-visit-title">Import your first invoices</h1>
+                    <p className="first-visit-body">
+                      Drop PDFs or photos of invoices here. FlowExtract reads each one, checks the tax and totals, and puts anything doubtful in Review.
+                    </p>
 
-                <div className={`first-visit-dropzone ${isWindowDragOver ? 'drag-active' : ''}`}>
-                  <span className="first-visit-drop-label">Drop files here</span>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => firstVisitFileInputRef.current?.click()}
-                  >
-                    Choose files
-                  </button>
-                  <span className="first-visit-hint">PDF, PNG or JPG. Up to 50 at a time.</span>
-                  <input
-                    ref={firstVisitFileInputRef}
-                    type="file"
-                    multiple
-                    accept=".pdf,.png,.jpg,.jpeg,.webp,.eml"
-                    onChange={(e) => {
-                      const files = e.target.files ? Array.from(e.target.files) : [];
-                      if (files.length > 0) {
-                        void startBulkUpload(files);
-                      }
-                      e.target.value = '';
+                    <div className={`first-visit-dropzone ${isWindowDragOver ? 'drag-active' : ''}`}>
+                      <span className="first-visit-drop-label">Drop files here</span>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => firstVisitFileInputRef.current?.click()}
+                      >
+                        Choose files
+                      </button>
+                      <span className="first-visit-hint">PDF, PNG or JPG. Up to 50 at a time.</span>
+                      <input
+                        ref={firstVisitFileInputRef}
+                        type="file"
+                        multiple
+                        accept=".pdf,.png,.jpg,.jpeg,.webp,.eml"
+                        onChange={(e) => {
+                          const files = e.target.files ? Array.from(e.target.files) : [];
+                          if (files.length > 0) {
+                            void startBulkUpload(files);
+                          }
+                          e.target.value = '';
+                        }}
+                        style={{ display: 'none' }}
+                      />
+                    </div>
+
+                    <ol className="first-visit-steps">
+                      <li><span className="num">1</span> Import</li>
+                      <li><span className="num">2</span> Check what is flagged</li>
+                      <li><span className="num">3</span> Export to Excel</li>
+                    </ol>
+                  </div>
+                </div>
+              ) : (
+                <div className="first-visit-wrap first-visit-leaving">
+                  <span style={{ color: 'var(--text-3)', fontSize: 'var(--fs-sm)' }}>
+                    Importing your invoices...
+                  </span>
+                </div>
+              )}
+
+              {rightTab === 'ask' && !panelLayout.rightCollapsed && (
+                <div className="right-pane-slot">
+                  <div
+                    role="separator"
+                    aria-orientation="vertical"
+                    aria-label="Resize review and Ask panel"
+                    aria-valuenow={panelLayout.rightWidth}
+                    aria-valuemin={RIGHT_MIN_PX}
+                    aria-valuemax={RIGHT_MAX_PX}
+                    tabIndex={0}
+                    className={`panel-resizer right-resizer${draggingSide === 'right' ? ' active' : ''}`}
+                    onPointerDown={(e) => startPanelDrag('right', e)}
+                    onPointerMove={(e) => movePanelDrag('right', e)}
+                    onPointerUp={(e) => endPanelDrag('right', e)}
+                    onPointerCancel={(e) => endPanelDrag('right', e)}
+                    onDoubleClick={() => resetPanelWidth('right')}
+                    onKeyDown={(e) => handleSeparatorKeyDown('right', e)}
+                    title="Drag to resize, double-click to reset"
+                  />
+                  <AuditDrawer
+                    invoice={null}
+                    tab={rightTab}
+                    onTabChange={setRightTab}
+                    onUpdated={handleInvoiceUpdated}
+                    onSaveToast={() => showToast('Changes saved')}
+                    onSelectInvoice={(id) => setSelectedId(id)}
+                    onSelectDocId={handleSelectDocId}
+                    askWorkspaceMeta={askWorkspaceMeta}
+                    onRequestImport={() => firstVisitFileInputRef.current?.click()}
+                    onShowQueueTab={(f) => setFilter(f)}
+                    isCollapsed={panelLayout.rightCollapsed}
+                    onToggleCollapse={toggleRightCollapsed}
+                    onAnswerArrived={() => {
+                      if (panelLayout.rightCollapsed) setAskUnread(true);
                     }}
-                    style={{ display: 'none' }}
                   />
                 </div>
-
-                <ol className="first-visit-steps">
-                  <li><span className="num">1</span> Import</li>
-                  <li><span className="num">2</span> Check what is flagged</li>
-                  <li><span className="num">3</span> Export to Excel</li>
-                </ol>
-              </div>
-            </div>
-          ) : invoices.length === 0 ? (
-            <div className="first-visit-wrap first-visit-leaving">
-              <span style={{ color: 'var(--text-3)', fontSize: 'var(--fs-sm)' }}>
-                Importing your invoices...
-              </span>
+              )}
             </div>
           ) : (
             <>

@@ -595,6 +595,7 @@ def _release_upload_slot(target_stem: str, doc_num: int) -> None:
 def upload_invoice(
     file: UploadFile = File(...),
     workspace_id: str = Depends(get_workspace),
+    response: Response = None,
 ):
     """
     Accepts an uploaded invoice file (.pdf, .png, .jpg, .jpeg, .webp, .eml).
@@ -603,44 +604,50 @@ def upload_invoice(
     In sync/files mode: runs synchronous extraction and returns the audited invoice.
     """
     if _is_async_extraction():
-        orig_name = Path(file.filename or "upload.pdf").name
-        ext = Path(orig_name).suffix.lower()
-        if ext not in {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".eml"}:
-            raise HTTPException(status_code=400, detail=f"Unsupported file type '{ext}'.")
-        raw_bytes = file.file.read()
-        if not raw_bytes:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        try:
+            orig_name = Path(file.filename or "upload.pdf").name
+            ext = Path(orig_name).suffix.lower()
+            if ext not in {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".eml"}:
+                raise HTTPException(status_code=400, detail=f"Unsupported file type '{ext}'.")
+            raw_bytes = file.file.read()
+            if not raw_bytes:
+                raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
-        limit_err = invoice_jobs.check_upload_limits(workspace_id, len(raw_bytes), orig_name, raw_bytes)
-        if limit_err:
-            raise HTTPException(status_code=413, detail=limit_err)
+            limit_err = invoice_jobs.check_upload_limits(workspace_id, len(raw_bytes), orig_name, raw_bytes)
+            if limit_err:
+                raise HTTPException(status_code=413, detail=limit_err)
 
-        repos = get_repos()
-        c_hash = invoice_jobs.sha256_bytes(raw_bytes)
-        existing = repos.invoices.find_by_content_hash(workspace_id, c_hash)
-        if existing is not None:
+            repos = get_repos()
+            c_hash = invoice_jobs.sha256_bytes(raw_bytes)
+            existing = repos.invoices.find_by_content_hash(workspace_id, c_hash)
+            if existing is not None:
+                return {
+                    "id": existing.id,
+                    "document_id": existing.document_id,
+                    "status": existing.status,
+                    "duplicate_of_hash": True,
+                }
+
+            doc_seq = repos.invoices.allocate_doc_seq(workspace_id)
+            inv_id = f"inv_{doc_seq}_{c_hash[:8]}"
+            mime = file.content_type or "application/pdf"
+            rec = repos.invoices.create_queued(workspace_id, inv_id, doc_seq, c_hash, orig_name, mime)
+            repos.blobs.put(workspace_id, inv_id, raw_bytes, file_name=orig_name)
+            job = repos.jobs.enqueue(workspace_id, inv_id)
+            if response is not None:
+                response.status_code = 202
             return {
-                "id": existing.id,
-                "document_id": existing.document_id,
-                "status": existing.status,
-                "duplicate_of_hash": True,
-            }
-
-        doc_seq = repos.invoices.allocate_doc_seq(workspace_id)
-        inv_id = f"inv_{doc_seq}_{c_hash[:8]}"
-        mime = file.content_type or "application/pdf"
-        rec = repos.invoices.create_queued(workspace_id, inv_id, doc_seq, c_hash, orig_name, mime)
-        repos.blobs.put(workspace_id, inv_id, raw_bytes, file_name=orig_name)
-        job = repos.jobs.enqueue(workspace_id, inv_id)
-        return JSONResponse(
-            status_code=202,
-            content={
                 "id": rec.id,
                 "document_id": rec.document_id,
                 "status": "queued",
                 "job_id": job.id,
-            },
-        )
+            }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            raise HTTPException(status_code=500, detail=f"Upload failed: {type(exc).__name__}: {exc}")
 
     target_stem: Optional[str] = None
     target_sample_path: Optional[Path] = None
