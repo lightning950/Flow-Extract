@@ -18,8 +18,10 @@ import { TopNav } from './components/TopNav';
 import { Queue } from './components/Queue';
 import { Viewer } from './components/Viewer';
 import { AuditDrawer } from './components/AuditDrawer';
+import { Arc } from './components/Arc';
 import { getInitials, getHue, formatDisplayDate } from './utils/format';
 import { toggleAskTab, type RightPanelTab } from './utils/askPanel';
+import { runWithColdStartRetry } from './utils/coldStart';
 import {
   LEFT_DEFAULT_PX,
   LEFT_MAX_PX,
@@ -92,14 +94,24 @@ export function App() {
   };
 
   const prevDoneJobIdsRef = useRef<Set<string>>(new Set());
+  const [startupStatus, setStartupStatus] = useState<'loading' | 'waking' | 'ready' | 'offline' | 'error'>('loading');
 
   const loadData = useCallback(async () => {
     try {
-      const [metricsData, invoicesData, jobsData] = await Promise.all([
-        fetchMetrics(),
-        fetchInvoices(),
-        fetchJobs().catch(() => []),
-      ]);
+      const [metricsData, invoicesData, jobsData] = await runWithColdStartRetry(
+        () =>
+          Promise.all([
+            fetchMetrics(),
+            fetchInvoices(),
+            fetchJobs().catch(() => []),
+          ]),
+        {
+          onWakingUp: () => {
+            setStartupStatus('waking');
+          },
+        }
+      );
+      setStartupStatus('ready');
       setKpis(metricsData);
       setInvoices(invoicesData);
       setJobs(jobsData);
@@ -114,6 +126,11 @@ export function App() {
       }
     } catch (err) {
       console.error('Failed to load initial data:', err);
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setStartupStatus('offline');
+      } else {
+        setStartupStatus((prev) => (prev === 'ready' ? 'ready' : 'error'));
+      }
     } finally {
       setIsLoadingQueue(false);
     }
@@ -787,7 +804,70 @@ export function App() {
                 } as React.CSSProperties
               }
             >
-              {isLoadingQueue ? (
+              {startupStatus === 'waking' ? (
+                <div className="first-visit-wrap">
+                  <div className="first-visit-card" role="status" aria-live="polite">
+                    <div style={{ marginBottom: '12px' }}>
+                      <Arc state="checking" size="welcome" />
+                    </div>
+                    <h1 className="first-visit-title">Waking up server</h1>
+                    <p className="first-visit-body">
+                      This free-tier instance sleeps when idle. Retrying automatically — this usually takes 30–50 seconds.
+                    </p>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => void loadData()}
+                    >
+                      Retry now
+                    </button>
+                  </div>
+                </div>
+              ) : startupStatus === 'offline' ? (
+                <div className="first-visit-wrap">
+                  <div className="first-visit-card" role="status" aria-live="polite">
+                    <div style={{ marginBottom: '12px' }}>
+                      <Arc state="offline" size="welcome" />
+                    </div>
+                    <h1 className="first-visit-title">You appear to be offline</h1>
+                    <p className="first-visit-body">
+                      Check your internet connection and retry.
+                    </p>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => {
+                        setStartupStatus('loading');
+                        void loadData();
+                      }}
+                    >
+                      Retry
+                    </button>
+                  </div>
+                </div>
+              ) : startupStatus === 'error' ? (
+                <div className="first-visit-wrap">
+                  <div className="first-visit-card" role="status" aria-live="polite">
+                    <div style={{ marginBottom: '12px' }}>
+                      <Arc state="ready" size="welcome" />
+                    </div>
+                    <h1 className="first-visit-title">Could not reach server</h1>
+                    <p className="first-visit-body">
+                      The server did not respond in time. Try again in a moment.
+                    </p>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => {
+                        setStartupStatus('loading');
+                        void loadData();
+                      }}
+                    >
+                      Retry
+                    </button>
+                  </div>
+                </div>
+              ) : isLoadingQueue ? (
                 <div className="first-visit-wrap" aria-hidden="true" />
               ) : bulkState.status !== 'running' && bulkState.failed === 0 ? (
                 <div className="first-visit-wrap">
