@@ -38,5 +38,45 @@
     "last_error": "final err",
     "locked_at": null,
     "created_at": "2026-12-24T13:23:16.925182+00:00"
+  },
+  {
+    "id": "3436be42-fe41-4270-8985-390a3eb6ba99",
+    "workspace_id": "ws_contract_test_a",
+    "invoice_id": "inv_j1",
+    "status": "failed",
+    "attempts": 3,
+    "last_error": "final err",
+    "locked_at": null,
+    "created_at": "2026-12-24T13:39:36.436142+00:00"
+  },
+  {
+    "id": "de7909c0-cf4e-4fb1-bfab-039d53b77fae",
+    "workspace_id": "ws_contract_test_a",
+    "invoice_id": "inv_j1",
+    "status": "failed",
+    "attempts": 3,
+    "last_error": "final err",
+    "locked_at": null,
+    "created_at": "2026-12-24T13:39:55.063509+00:00"
+  },
+  {
+    "id": "a42eefc5-27e7-42f4-b863-73f5b53c08a0",
+    "workspace_id": "ws_contract_test_a",
+    "invoice_id": "inv_j1",
+    "status": "failed",
+    "attempts": 3,
+    "last_error": "final err",
+    "locked_at": null,
+    "created_at": "2026-12-24T13:40:30.548096+00:00"
+  },
+  {
+    "id": "7e6e1301-4602-460f-99f7-e638efd60247",
+    "workspace_id": "ws_contract_test_a",
+    "invoice_id": "inv_j1",
+    "status": "failed",
+    "attempts": 3,
+    "last_error": "final err",
+    "locked_at": null,
+    "created_at": "2026-12-24T13:41:03.399981+00:00"
   }
 ]

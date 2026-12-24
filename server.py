@@ -46,7 +46,9 @@ from ui_logic import (
     generate_export_excel,
     generate_export_zip,
     invalidate_results_cache,
+    is_postgres_backend,
     load_results,
+    load_workspace_results,
     save_correction,
 )
 
@@ -192,7 +194,7 @@ def chat_with_invoices(body: ChatRequest, workspace_id: str = Depends(get_worksp
             "complete": False,
         }
     try:
-        res = invoice_chat.ask_invoices(body.message, history=body.history)
+        res = invoice_chat.ask_invoices(body.message, history=body.history, workspace_id=workspace_id)
         repos.usage.increment(day, f"ws:{workspace_id}", "chat", 1)
         if res.get("kind") in {"answer", "greeting", "off_topic", "no_results"}:
             repos.chat.append_message(workspace_id, {"role": "user", "content": body.message})
@@ -225,7 +227,9 @@ def chat_with_invoices_stream(body: ChatRequest, workspace_id: str = Depends(get
 
     def _worker() -> None:
         try:
-            res = invoice_chat.ask_invoices(body.message, history=body.history, on_event=_emit)
+            res = invoice_chat.ask_invoices(
+                body.message, history=body.history, on_event=_emit, workspace_id=workspace_id
+            )
             # Ensure pre-model/error responses also emit a final event
             if res.get("kind") in {"empty_workspace", "no_valid_invoices", "indexing", "error"}:
                 q_events.put((
@@ -289,10 +293,149 @@ def chat_with_invoices_stream(body: ChatRequest, workspace_id: str = Depends(get
     )
 
 
+def _load_one_ws(
+    workspace_id: str, invoice_id: str
+) -> tuple[ExtractionResult, str, Optional[float], Optional[Path], Optional[Path]]:
+    """Load a single invoice from Postgres or local files, raising 404 if missing."""
+    if is_postgres_backend():
+        rec = get_repos().invoices.get(workspace_id, invoice_id)
+        if rec is None or not rec.extracted:
+            raise HTTPException(status_code=404, detail="Invoice record not found")
+        res = ExtractionResult(**rec.extracted)
+        if not getattr(res, "document_id", None):
+            res.document_id = rec.document_id
+        src_path = Path(rec.file_name) if rec.file_name else None
+        return res, rec.raw_text or "", None, None, src_path
+
+    json_path = OUTPUT_DIR / f"{invoice_id}.json"
+    if not json_path.exists():
+        raise HTTPException(status_code=404, detail="Invoice record not found")
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    res = ExtractionResult(**data)
+    mtime = json_path.stat().st_mtime if json_path.exists() else None
+    src_path = find_sample_file(invoice_id)
+    return res, "", mtime, json_path, src_path
+
+
+def _save_one_ws(
+    workspace_id: str,
+    invoice_id: str,
+    res: ExtractionResult,
+    raw_text: str = "",
+    json_path: Optional[Path] = None,
+) -> None:
+    """Persist an updated ExtractionResult to Postgres or local files."""
+    if is_postgres_backend():
+        get_repos().invoices.save_extracted(
+            workspace_id,
+            invoice_id,
+            res.model_dump(mode="json"),
+            raw_text=raw_text,
+            status="ready",
+        )
+        return
+    target = json_path or (OUTPUT_DIR / f"{invoice_id}.json")
+    target.write_text(res.model_dump_json(indent=2), encoding="utf-8")
+
+
+def _append_audit_ws(
+    workspace_id: str,
+    invoice_id: str,
+    event_type: str,
+    actor: str = "system",
+    payload: Optional[dict[str, Any]] = None,
+    ts: Optional[str] = None,
+) -> dict[str, Any]:
+    """Append an audit event to Postgres or local JSONL."""
+    if is_postgres_backend():
+        return get_repos().audit.append_event(
+            workspace_id, invoice_id, event_type, actor=actor, payload=payload or {}, ts=ts
+        )
+    return append_event(invoice_id, event_type, actor=actor, payload=payload or {}, ts=ts)
+
+
+def _revalidate_remaining_ws(
+    workspace_id: str,
+    exclude_id: Optional[str],
+    only_if_has_dup: bool = True,
+) -> None:
+    """Re-evaluate duplicate flags across remaining active invoices after delete/reject/restore."""
+    existing_index = _get_existing_invoices_index(exclude_id=exclude_id, workspace_id=workspace_id)
+    if is_postgres_backend():
+        repos = get_repos()
+        for rec in repos.invoices.list_all(workspace_id):
+            if exclude_id and rec.id == exclude_id:
+                continue
+            if not rec.extracted:
+                continue
+            try:
+                o_res = ExtractionResult(**rec.extracted)
+                if o_res.rejected:
+                    continue
+                has_dup = any(getattr(i, "check", None) == "duplicate_invoice" for i in o_res.validation_issues)
+                if only_if_has_dup and not has_dup:
+                    continue
+                fresh = validate_invoice(
+                    o_res.invoice,
+                    existing_invoices=existing_index,
+                    current_id=rec.id,
+                    current_mtime=None,
+                )
+                if only_if_has_dup or len(fresh) != len(o_res.validation_issues):
+                    o_res.validation_issues = fresh
+                    o_res.needs_review = compute_needs_review(
+                        fresh,
+                        o_res.field_confidences,
+                        o_res.human_reviewed,
+                        invoice=o_res.invoice,
+                    )
+                    repos.invoices.save_extracted(
+                        workspace_id,
+                        rec.id,
+                        o_res.model_dump(mode="json"),
+                        raw_text=rec.raw_text or "",
+                        status="ready",
+                    )
+            except Exception:
+                pass
+        return
+
+    if not OUTPUT_DIR.exists():
+        return
+    for other_path in OUTPUT_DIR.glob("*.json"):
+        if exclude_id and other_path.stem == exclude_id:
+            continue
+        try:
+            o_data = json.loads(other_path.read_text(encoding="utf-8"))
+            o_res = ExtractionResult(**o_data)
+            if o_res.rejected:
+                continue
+            has_dup = any(getattr(i, "check", None) == "duplicate_invoice" for i in o_res.validation_issues)
+            if only_if_has_dup and not has_dup:
+                continue
+            fresh = validate_invoice(
+                o_res.invoice,
+                existing_invoices=existing_index,
+                current_id=other_path.stem,
+                current_mtime=other_path.stat().st_mtime if other_path.exists() else None,
+            )
+            if only_if_has_dup or len(fresh) != len(o_res.validation_issues):
+                o_res.validation_issues = fresh
+                o_res.needs_review = compute_needs_review(
+                    fresh,
+                    o_res.field_confidences,
+                    o_res.human_reviewed,
+                    invoice=o_res.invoice,
+                )
+                other_path.write_text(o_res.model_dump_json(indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+
 @app.get("/api/metrics")
-def get_metrics():
+def get_metrics(workspace_id: str = Depends(get_workspace)):
     """Returns top executive KPI statistics across all processed documents."""
-    results = load_results()
+    results = load_workspace_results(workspace_id)
     return compute_kpis(results)
 
 
@@ -300,12 +443,13 @@ def get_metrics():
 def list_invoices(
     filter_status: Optional[str] = None,
     search: Optional[str] = None,
+    workspace_id: str = Depends(get_workspace),
 ):
     """
     Returns high-density queue items for the left pane master document list.
     Enables 1-click document selection without dropdown menus.
     """
-    results = load_results()
+    results = load_workspace_results(workspace_id)
     items = []
 
     for src_path, json_path, res in results:
@@ -390,9 +534,30 @@ def list_invoices(
     return items
 
 
-def _get_existing_invoices_index(exclude_id: str | None = None) -> list[dict]:
+def _get_existing_invoices_index(
+    exclude_id: str | None = None,
+    workspace_id: str = "default",
+) -> list[dict]:
     """Index existing invoices for cross-document duplicate detection (excluding rejected)."""
     index = []
+    if is_postgres_backend():
+        for rec in get_repos().invoices.list_all(workspace_id):
+            if exclude_id and rec.id == exclude_id:
+                continue
+            if not rec.extracted or rec.extracted.get("rejected", False):
+                continue
+            inv = rec.extracted.get("invoice", {})
+            index.append({
+                "id": rec.id,
+                "source_file": rec.file_name or rec.id,
+                "vendor_name": inv.get("vendor_name"),
+                "invoice_number": inv.get("invoice_number"),
+                "total": inv.get("total"),
+                "human_reviewed": rec.extracted.get("human_reviewed", False),
+                "mtime": 0.0,
+            })
+        return index
+
     if not OUTPUT_DIR.exists():
         return index
     for p in OUTPUT_DIR.glob("*.json"):
@@ -420,24 +585,17 @@ def _get_existing_invoices_index(exclude_id: str | None = None) -> list[dict]:
 
 
 @app.get("/api/invoices/{invoice_id}")
-def get_invoice_detail(invoice_id: str):
+def get_invoice_detail(invoice_id: str, workspace_id: str = Depends(get_workspace)):
     """
     Returns full invoice data, rendered page counts, and translated
     plain-English humanized issue cards.
     """
-    json_path = OUTPUT_DIR / f"{invoice_id}.json"
-    if not json_path.exists():
-        raise HTTPException(status_code=404, detail="Invoice record not found")
-
-    data = json.loads(json_path.read_text(encoding="utf-8"))
-    res = ExtractionResult(**data)
+    res, raw_text, current_mtime, json_path, src_path = _load_one_ws(workspace_id, invoice_id)
     inv = res.invoice
-    src_path = find_sample_file(invoice_id)
 
     # Dynamic re-validation if not human-reviewed and not rejected
     if not res.human_reviewed and not getattr(res, "rejected", False):
-        existing_index = _get_existing_invoices_index(exclude_id=invoice_id)
-        current_mtime = json_path.stat().st_mtime if json_path.exists() else None
+        existing_index = _get_existing_invoices_index(exclude_id=invoice_id, workspace_id=workspace_id)
         fresh_issues = validate_invoice(
             inv,
             existing_invoices=existing_index,
@@ -454,7 +612,7 @@ def get_invoice_detail(invoice_id: str):
             res.validation_issues = fresh_issues
             res.needs_review = fresh_needs_review
             try:
-                json_path.write_text(res.model_dump_json(indent=2), encoding="utf-8")
+                _save_one_ws(workspace_id, invoice_id, res, raw_text=raw_text, json_path=json_path)
             except Exception:
                 pass
 
@@ -475,7 +633,26 @@ def get_invoice_detail(invoice_id: str):
 
     if src_path:
         ext = src_path.suffix.lower()
-        if ext == ".pdf":
+        if is_postgres_backend():
+            blob = get_repos().blobs.get(workspace_id, invoice_id)
+            if ext == ".pdf":
+                source_type = "pdf"
+                if blob:
+                    try:
+                        doc = fitz.open(stream=blob, filetype="pdf")
+                        pages_count = len(doc)
+                        doc.close()
+                    except Exception:
+                        pages_count = 1
+                else:
+                    pages_count = 1
+            elif ext == ".eml":
+                source_type = "eml"
+                email_text = blob.decode("utf-8", errors="replace") if blob else ""
+            else:
+                source_type = "image"
+                pages_count = 1
+        elif ext == ".pdf":
             source_type = "pdf"
             try:
                 doc = fitz.open(src_path)
@@ -792,11 +969,20 @@ class RejectRequest(BaseModel):
 
 
 @app.delete("/api/invoices/{invoice_id}")
-def delete_invoice(invoice_id: str):
+def delete_invoice(invoice_id: str, workspace_id: str = Depends(get_workspace)):
     """
     Permanently deletes an imported invoice's extracted JSON, source file, and audit log,
     and re-evaluates remaining active documents so stale duplicate flags clear.
     """
+    if is_postgres_backend():
+        repos = get_repos()
+        repos.blobs.delete(workspace_id, invoice_id)
+        deleted = repos.invoices.delete(workspace_id, invoice_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Invoice record not found")
+        _revalidate_remaining_ws(workspace_id, exclude_id=invoice_id, only_if_has_dup=True)
+        return {"status": "deleted", "id": invoice_id}
+
     with _upload_lock:
         json_path = OUTPUT_DIR / f"{invoice_id}.json"
         if not json_path.exists():
@@ -812,34 +998,7 @@ def delete_invoice(invoice_id: str):
         if audit_path.exists():
             audit_path.unlink(missing_ok=True)
 
-    # Re-evaluate remaining invoices in case a duplicate warning pointed to the deleted doc
-    existing_index = _get_existing_invoices_index(exclude_id=invoice_id)
-    if OUTPUT_DIR.exists():
-        for other_path in OUTPUT_DIR.glob("*.json"):
-            try:
-                o_data = json.loads(other_path.read_text(encoding="utf-8"))
-                o_res = ExtractionResult(**o_data)
-                if o_res.rejected:
-                    continue
-                has_dup = any(getattr(i, "check", None) == "duplicate_invoice" for i in o_res.validation_issues)
-                if has_dup:
-                    fresh = validate_invoice(
-                        o_res.invoice,
-                        existing_invoices=existing_index,
-                        current_id=other_path.stem,
-                        current_mtime=other_path.stat().st_mtime if other_path.exists() else None,
-                    )
-                    o_res.validation_issues = fresh
-                    o_res.needs_review = compute_needs_review(
-                        fresh,
-                        o_res.field_confidences,
-                        o_res.human_reviewed,
-                        invoice=o_res.invoice,
-                    )
-                    other_path.write_text(o_res.model_dump_json(indent=2), encoding="utf-8")
-            except Exception:
-                pass
-
+    _revalidate_remaining_ws(workspace_id, exclude_id=invoice_id, only_if_has_dup=True)
     invalidate_results_cache()
     invoice_rag.invalidate_raw_text_cache(OUTPUT_DIR / f"{invoice_id}.json")
     _rebuild_rag_index_safe()
@@ -847,7 +1006,11 @@ def delete_invoice(invoice_id: str):
 
 
 @app.post("/api/invoices/{invoice_id}/reject")
-def reject_invoice(invoice_id: str, body: RejectRequest = RejectRequest()):
+def reject_invoice(
+    invoice_id: str,
+    body: RejectRequest = RejectRequest(),
+    workspace_id: str = Depends(get_workspace),
+):
     """
     Marks an invoice as rejected with an optional audit reason, removing it from
     active review and moving it to the Rejected tab. Also clears duplicate flags on
@@ -855,14 +1018,9 @@ def reject_invoice(invoice_id: str, body: RejectRequest = RejectRequest()):
     """
     from datetime import datetime, timezone
 
-    json_path = OUTPUT_DIR / f"{invoice_id}.json"
-    if not json_path.exists():
-        raise HTTPException(status_code=404, detail="Invoice record not found")
-
-    current_data = json.loads(json_path.read_text(encoding="utf-8"))
-    res = ExtractionResult(**current_data)
+    res, raw_text, _, json_path, _ = _load_one_ws(workspace_id, invoice_id)
     res.rejected = True
-    
+
     # Enforce non-empty rejection reason
     rej_reason = (body.reason or "").strip()
     if not rej_reason:
@@ -876,11 +1034,12 @@ def reject_invoice(invoice_id: str, body: RejectRequest = RejectRequest()):
     res.human_reviewed = False
     # Clear duplicate_invoice issues from this rejected document
     res.validation_issues = [i for i in res.validation_issues if getattr(i, "check", None) != "duplicate_invoice"]
-    json_path.write_text(res.model_dump_json(indent=2), encoding="utf-8")
+    _save_one_ws(workspace_id, invoice_id, res, raw_text=raw_text, json_path=json_path)
 
     # Record immutable audit event
     try:
-        append_event(
+        _append_audit_ws(
+            workspace_id,
             invoice_id,
             "rejected",
             actor="local user",
@@ -890,62 +1049,31 @@ def reject_invoice(invoice_id: str, body: RejectRequest = RejectRequest()):
     except Exception as e:
         print(f"[Audit Warning] Failed to log reject event: {e}")
 
-    # Re-evaluate remaining invoices so their duplicate warning disappears if all copies are resolved
-    existing_index = _get_existing_invoices_index(exclude_id=invoice_id)
-    for other_path in OUTPUT_DIR.glob("*.json"):
-        if other_path.stem == invoice_id:
-            continue
-        try:
-            o_data = json.loads(other_path.read_text(encoding="utf-8"))
-            o_res = ExtractionResult(**o_data)
-            if o_res.rejected:
-                continue
-            has_dup = any(getattr(i, "check", None) == "duplicate_invoice" for i in o_res.validation_issues)
-            if has_dup:
-                fresh = validate_invoice(
-                    o_res.invoice,
-                    existing_invoices=existing_index,
-                    current_id=other_path.stem,
-                    current_mtime=other_path.stat().st_mtime if other_path.exists() else None,
-                )
-                o_res.validation_issues = fresh
-                o_res.needs_review = compute_needs_review(
-                    fresh,
-                    o_res.field_confidences,
-                    o_res.human_reviewed,
-                    invoice=o_res.invoice,
-                )
-                other_path.write_text(o_res.model_dump_json(indent=2), encoding="utf-8")
-        except Exception:
-            pass
+    _revalidate_remaining_ws(workspace_id, exclude_id=invoice_id, only_if_has_dup=True)
 
-    invalidate_results_cache()
-    _rebuild_rag_index_safe()
-    return get_invoice_detail(invoice_id)
+    if not is_postgres_backend():
+        invalidate_results_cache()
+        _rebuild_rag_index_safe()
+    return get_invoice_detail(invoice_id, workspace_id=workspace_id)
 
 
 @app.post("/api/invoices/{invoice_id}/restore")
-def restore_invoice(invoice_id: str):
+def restore_invoice(invoice_id: str, workspace_id: str = Depends(get_workspace)):
     """
     Restores a rejected invoice back to the active review queue and re-evaluates validation.
     """
-    json_path = OUTPUT_DIR / f"{invoice_id}.json"
-    if not json_path.exists():
-        raise HTTPException(status_code=404, detail="Invoice record not found")
-
-    current_data = json.loads(json_path.read_text(encoding="utf-8"))
-    res = ExtractionResult(**current_data)
+    res, raw_text, current_mtime, json_path, _ = _load_one_ws(workspace_id, invoice_id)
     res.rejected = False
     res.rejection_reason = None
     res.rejected_at = None
     res.human_reviewed = False
 
-    existing_index = _get_existing_invoices_index(exclude_id=invoice_id)
+    existing_index = _get_existing_invoices_index(exclude_id=invoice_id, workspace_id=workspace_id)
     fresh_issues, fresh_rules = validate_invoice_detailed(
         res.invoice,
         existing_invoices=existing_index,
         current_id=invoice_id,
-        current_mtime=json_path.stat().st_mtime if json_path.exists() else None,
+        current_mtime=current_mtime,
     )
     res.validation_issues = fresh_issues
     res.needs_review = compute_needs_review(
@@ -954,17 +1082,13 @@ def restore_invoice(invoice_id: str):
         res.human_reviewed,
         invoice=res.invoice,
     )
-    json_path.write_text(res.model_dump_json(indent=2), encoding="utf-8")
+    _save_one_ws(workspace_id, invoice_id, res, raw_text=raw_text, json_path=json_path)
 
     # Record immutable audit events
     try:
-        append_event(
-            invoice_id,
-            "restored",
-            actor="local user",
-            payload={},
-        )
-        append_event(
+        _append_audit_ws(workspace_id, invoice_id, "restored", actor="local user", payload={})
+        _append_audit_ws(
+            workspace_id,
             invoice_id,
             "validated",
             actor="system",
@@ -973,48 +1097,25 @@ def restore_invoice(invoice_id: str):
     except Exception as e:
         print(f"[Audit Warning] Failed to log restore event: {e}")
 
-    # Re-evaluate other active documents in case this restored invoice collides
-    all_index = _get_existing_invoices_index()
-    for other_path in OUTPUT_DIR.glob("*.json"):
-        if other_path.stem == invoice_id:
-            continue
-        try:
-            o_data = json.loads(other_path.read_text(encoding="utf-8"))
-            o_res = ExtractionResult(**o_data)
-            if o_res.rejected:
-                continue
-            fresh = validate_invoice(
-                o_res.invoice,
-                existing_invoices=all_index,
-                current_id=other_path.stem,
-                current_mtime=other_path.stat().st_mtime if other_path.exists() else None,
-            )
-            if len(fresh) != len(o_res.validation_issues):
-                o_res.validation_issues = fresh
-                o_res.needs_review = compute_needs_review(
-                    fresh,
-                    o_res.field_confidences,
-                    o_res.human_reviewed,
-                    invoice=o_res.invoice,
-                )
-                other_path.write_text(o_res.model_dump_json(indent=2), encoding="utf-8")
-        except Exception:
-            pass
+    _revalidate_remaining_ws(workspace_id, exclude_id=invoice_id, only_if_has_dup=False)
 
-    invalidate_results_cache()
-    _rebuild_rag_index_safe()
-    return get_invoice_detail(invoice_id)
+    if not is_postgres_backend():
+        invalidate_results_cache()
+        _rebuild_rag_index_safe()
+    return get_invoice_detail(invoice_id, workspace_id=workspace_id)
 
 
 @app.post("/api/invoices/{invoice_id}")
-def update_invoice(invoice_id: str, payload: dict[str, Any]):
+def update_invoice(
+    invoice_id: str,
+    payload: dict[str, Any],
+    workspace_id: str = Depends(get_workspace),
+):
     """
     Persists reviewer corrections, re-validates with deterministic rules,
     and returns the freshly audited record.
     """
-    json_path = OUTPUT_DIR / f"{invoice_id}.json"
-    if not json_path.exists():
-        raise HTTPException(status_code=404, detail="Invoice record not found")
+    result, raw_text, current_mtime, json_path, _ = _load_one_ws(workspace_id, invoice_id)
 
     force_approve = payload.pop("__approve", False)
     confirmed_fields = payload.pop("confirmed_fields", [])
@@ -1023,8 +1124,6 @@ def update_invoice(invoice_id: str, payload: dict[str, Any]):
     else:
         confirmed_fields_set = set()
 
-    current_data = json.loads(json_path.read_text(encoding="utf-8"))
-    result = ExtractionResult(**current_data)
     old_inv = result.invoice
 
     # Reconstruct updated Invoice
@@ -1075,17 +1174,36 @@ def update_invoice(invoice_id: str, payload: dict[str, Any]):
     )
     result.human_reviewed = not has_remaining_gating
 
-    existing_index = _get_existing_invoices_index(exclude_id=invoice_id)
-    saved_result = save_correction(json_path, result, existing_invoices=existing_index)
+    existing_index = _get_existing_invoices_index(exclude_id=invoice_id, workspace_id=workspace_id)
+    if is_postgres_backend():
+        fresh_issues = validate_invoice(
+            result.invoice,
+            existing_invoices=existing_index,
+            current_id=invoice_id,
+            current_mtime=None,
+        )
+        result.validation_issues = fresh_issues
+        result.needs_review = compute_needs_review(
+            fresh_issues,
+            result.field_confidences,
+            result.human_reviewed,
+            invoice=result.invoice,
+        )
+        saved_result = result
+        _save_one_ws(workspace_id, invoice_id, saved_result, raw_text=raw_text)
+    else:
+        saved_result = save_correction(json_path, result, existing_invoices=existing_index)
+
     if force_approve:
         saved_result.rejected = False
         saved_result.rejection_reason = None
         saved_result.rejected_at = None
         saved_result.needs_review = False
         saved_result.human_reviewed = True
-        json_path.write_text(saved_result.model_dump_json(indent=2), encoding="utf-8")
+        _save_one_ws(workspace_id, invoice_id, saved_result, raw_text=raw_text, json_path=json_path)
         try:
-            append_event(
+            _append_audit_ws(
+                workspace_id,
                 invoice_id,
                 "approved",
                 actor="local user",
@@ -1097,7 +1215,8 @@ def update_invoice(invoice_id: str, payload: dict[str, Any]):
         # Audit event for cleared confidence flags if any were edited or confirmed
         if edited_fields or confirmed_logged:
             try:
-                append_event(
+                _append_audit_ws(
+                    workspace_id,
                     invoice_id,
                     "confidence_cleared",
                     actor="local user",
@@ -1117,7 +1236,8 @@ def update_invoice(invoice_id: str, payload: dict[str, Any]):
                 existing_invoices=existing_index,
                 current_id=invoice_id,
             )
-            append_event(
+            _append_audit_ws(
+                workspace_id,
                 invoice_id,
                 "validated",
                 actor="system",
@@ -1126,7 +1246,8 @@ def update_invoice(invoice_id: str, payload: dict[str, Any]):
         except Exception as e:
             print(f"[Audit Warning] Failed to log update validated event: {e}")
 
-    invalidate_results_cache()
+    if not is_postgres_backend():
+        invalidate_results_cache()
     humanized_issues = [humanize_issue(i, saved_result.invoice) for i in saved_result.validation_issues]
     confidence_notes = [
         humanize_confidence_warning(fc)
@@ -1146,10 +1267,16 @@ def update_invoice(invoice_id: str, payload: dict[str, Any]):
 
 
 @app.get("/api/invoices/{invoice_id}/events")
-def get_invoice_events(invoice_id: str):
+def get_invoice_events(invoice_id: str, workspace_id: str = Depends(get_workspace)):
     """
     Returns the immutable audit event log for the invoice sorted by ts ascending.
     """
+    if is_postgres_backend():
+        rec = get_repos().invoices.get(workspace_id, invoice_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="Invoice record not found")
+        return get_repos().audit.get_events(workspace_id, invoice_id)
+
     json_path = OUTPUT_DIR / f"{invoice_id}.json"
     if not json_path.exists():
         raise HTTPException(status_code=404, detail="Invoice record not found")
@@ -1161,20 +1288,32 @@ class NoteRequest(BaseModel):
 
 
 @app.post("/api/invoices/{invoice_id}/notes")
-def add_invoice_note(invoice_id: str, body: NoteRequest):
+def add_invoice_note(
+    invoice_id: str,
+    body: NoteRequest,
+    workspace_id: str = Depends(get_workspace),
+):
     """
     Appends an immutable audit note event to the invoice's audit log.
     Trims whitespace, rejects empty notes, caps length at 2000 chars.
     """
-    json_path = OUTPUT_DIR / f"{invoice_id}.json"
-    if not json_path.exists():
-        raise HTTPException(status_code=404, detail="Invoice record not found")
-
     text = (body.text or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="Note text cannot be empty.")
     if len(text) > 2000:
         raise HTTPException(status_code=400, detail="Note text cannot exceed 2000 characters.")
+
+    if is_postgres_backend():
+        rec = get_repos().invoices.get(workspace_id, invoice_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="Invoice record not found")
+        return get_repos().audit.append_event(
+            workspace_id, invoice_id, "note_added", actor="local user", payload={"text": text}
+        )
+
+    json_path = OUTPUT_DIR / f"{invoice_id}.json"
+    if not json_path.exists():
+        raise HTTPException(status_code=404, detail="Invoice record not found")
 
     event = append_event(
         invoice_id=invoice_id,
@@ -1189,10 +1328,39 @@ def add_invoice_note(invoice_id: str, body: NoteRequest):
 def get_invoice_preview(
     invoice_id: str,
     page: int = Query(0, ge=0, description="Page index (0-based) for multi-page PDFs"),
+    workspace_id: str = Depends(get_workspace),
 ):
     """
     Renders high-res PDF pages on-the-fly or streams raw image files.
     """
+    if is_postgres_backend():
+        repos = get_repos()
+        rec = repos.invoices.get(workspace_id, invoice_id)
+        blob = repos.blobs.get(workspace_id, invoice_id)
+        if rec is None or blob is None:
+            raise HTTPException(status_code=404, detail="Source document not found")
+        ext = Path(rec.file_name or "doc.pdf").suffix.lower()
+        if ext == ".pdf":
+            try:
+                doc = fitz.open(stream=blob, filetype="pdf")
+                if page >= len(doc):
+                    doc.close()
+                    raise HTTPException(status_code=400, detail="Page index out of bounds")
+                pdf_page = doc[page]
+                pix = pdf_page.get_pixmap(matrix=fitz.Matrix(200 / 72, 200 / 72))
+                png_bytes = pix.tobytes("png")
+                doc.close()
+                return Response(content=png_bytes, media_type="image/png")
+            except HTTPException:
+                raise
+            except Exception as e:
+                raise HTTPException(status_code=500, detail=f"Failed to render PDF page: {e}")
+        elif ext in {".png", ".jpg", ".jpeg", ".webp"}:
+            media_type = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
+            return Response(content=blob, media_type=media_type)
+        else:
+            raise HTTPException(status_code=400, detail="Preview not available as image for this document type")
+
     src_path = find_sample_file(invoice_id)
     if not src_path or not src_path.exists():
         raise HTTPException(status_code=404, detail="Source document not found on disk")
@@ -1223,9 +1391,9 @@ def get_invoice_preview(
 
 
 @app.get("/api/export")
-def download_export():
+def download_export(workspace_id: str = Depends(get_workspace)):
     """Generates and streams the 2-sheet batch accounting ZIP export."""
-    results = load_results()
+    results = load_workspace_results(workspace_id)
     if not results:
         raise HTTPException(status_code=400, detail="No extracted records to export")
 
@@ -1244,13 +1412,16 @@ class ExportExcelRequest(BaseModel):
 
 
 @app.post("/api/export/excel")
-def export_excel(req: Optional[ExportExcelRequest] = None):
+def export_excel(
+    req: Optional[ExportExcelRequest] = None,
+    workspace_id: str = Depends(get_workspace),
+):
     """
     Generates and streams the structured Microsoft Excel (.xlsx) accounting workbook.
     Accepts an optional list of invoice IDs to export in client-specified order.
     Validates IDs, removes duplicates, and logs an append-only audit event per exported document.
     """
-    results = load_results()
+    results = load_workspace_results(workspace_id)
     if not results:
         raise HTTPException(status_code=400, detail="No extracted records to export")
 
@@ -1318,9 +1489,10 @@ def export_excel(req: Optional[ExportExcelRequest] = None):
     for _, json_path, _ in ordered_results:
         inv_id = json_path.stem
         try:
-            append_event(
-                invoice_id=inv_id,
-                event_type="exported",
+            _append_audit_ws(
+                workspace_id,
+                inv_id,
+                "exported",
                 actor="user",
                 payload={
                     "filename": filename,
@@ -1342,9 +1514,9 @@ def export_excel(req: Optional[ExportExcelRequest] = None):
 
 
 @app.get("/api/export/excel")
-def download_export_excel():
+def download_export_excel(workspace_id: str = Depends(get_workspace)):
     """Backward-compatible GET handler (exports all invoices)."""
-    return export_excel(None)
+    return export_excel(None, workspace_id=workspace_id)
 
 
 # Mount pre-built React frontend if present

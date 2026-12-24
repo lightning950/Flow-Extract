@@ -6,14 +6,33 @@ Reuses filter_valid_results() from ui_logic.py so all numbers match Totals_by_Cu
 from __future__ import annotations
 
 from collections import defaultdict
+import contextvars
 from datetime import date
 import statistics
 from typing import Any, Optional
 
 import rag
 from rag import DEFAULT_SEARCH_K
-from ui_logic import filter_valid_results, load_results
+from ui_logic import filter_valid_results, is_postgres_backend, load_results, load_workspace_results
 from validate import compute_gst_check, verify_gstin_checksum
+
+_CURRENT_WORKSPACE_ID: contextvars.ContextVar[str] = contextvars.ContextVar("workspace_id", default="default")
+
+
+def set_workspace_context(workspace_id: str) -> contextvars.Token:
+    """Bind the active workspace_id for analytics tool calls in the current context."""
+    return _CURRENT_WORKSPACE_ID.set(workspace_id or "default")
+
+
+def get_workspace_context() -> str:
+    """Return the active workspace_id for analytics tool calls."""
+    return _CURRENT_WORKSPACE_ID.get()
+
+
+def _load_results_ws():
+    if is_postgres_backend():
+        return load_workspace_results(get_workspace_context())
+    return load_results()
 
 MARKETPLACE_FEE_KEYWORDS: tuple[str, ...] = (
     "shipping",
@@ -92,7 +111,7 @@ def get_spend_summary(
     'gl_category', 'vendor', 'currency', 'month' (YYYY-MM), 'billing_address', or 'buyer_name',
     excluding rejected and duplicate invoices.
     """
-    valid = filter_valid_results(load_results())
+    valid = filter_valid_results(_load_results_ws())
     buckets: dict[tuple[str, str], dict[str, Any]] = {}
     all_doc_ids: list[str] = []
 
@@ -157,7 +176,7 @@ def get_tax_summary(
     """
     Summarize CGST, SGST, IGST, and total tax across valid (non-rejected, non-duplicate) invoices.
     """
-    valid = filter_valid_results(load_results())
+    valid = filter_valid_results(_load_results_ws())
     by_curr: dict[str, dict[str, Any]] = defaultdict(
         lambda: {"document_count": 0, "cgst": 0.0, "sgst": 0.0, "igst": 0.0, "tax_total": 0.0}
     )
@@ -197,7 +216,7 @@ def get_tax_breakdown(
     Compute per-document CGST, SGST, IGST, and total tax, plus top-level summary and grouped totals
     ('document', 'gl_category', or 'vendor'), excluding rejected and duplicate invoices.
     """
-    valid = filter_valid_results(load_results())
+    valid = filter_valid_results(_load_results_ws())
     documents: list[dict[str, Any]] = []
     buckets: dict[tuple[str, str], dict[str, Any]] = {}
     doc_ids: list[str] = []
@@ -311,7 +330,7 @@ def check_line_item_totals() -> dict[str, Any]:
     Compare the sum of line_items.total against subtotal/total per valid document.
     Returns only documents where abs(diff) > 0.01, plus checked_count, mismatch_count, and doc_ids.
     """
-    valid = filter_valid_results(load_results())
+    valid = filter_valid_results(_load_results_ws())
     checked_count = 0
     discrepancies: list[dict[str, Any]] = []
 
@@ -362,7 +381,7 @@ def list_exceptions(kind: str = "all") -> dict[str, Any]:
     """
     List invoices with exceptions: 'needs_review', 'duplicates', 'gst_mismatch', 'diff_nonzero', or 'all'.
     """
-    results = load_results()
+    results = _load_results_ws()
     matches: list[dict[str, Any]] = []
 
     for _, jp, res in results:
@@ -431,7 +450,7 @@ def find_invoices(
     with deterministic Python sorting (sort_by: 'total'|'date'|'vendor'|'subtotal'|'tax_total'|'invoice_number',
     order: 'asc'|'desc', limit: optional int). Ties break by doc_id ascending.
     """
-    valid = filter_valid_results(load_results())
+    valid = filter_valid_results(_load_results_ws())
     found: list[dict[str, Any]] = []
 
     for _, jp, res in valid:
@@ -520,10 +539,16 @@ def find_text_exact(term: str) -> dict[str, Any]:
     if not needle:
         return {"term": term, "count": 0, "doc_ids": [], "matches": []}
 
-    valid = filter_valid_results(load_results())
+    valid = filter_valid_results(_load_results_ws())
+    raw_by_id: dict[str, str] = {}
+    if is_postgres_backend():
+        from storage import get_repos
+        for rec in get_repos().invoices.list_all(get_workspace_context()):
+            raw_by_id[rec.id] = rec.raw_text or ""
+
     matches: list[dict[str, Any]] = []
     for sp, jp, res in valid:
-        raw_text = rag.get_cached_raw_text(sp, jp, res)
+        raw_text = raw_by_id.get(jp.stem, "") if is_postgres_backend() else rag.get_cached_raw_text(sp, jp, res)
         idx = raw_text.lower().find(needle)
         if idx >= 0:
             start = max(0, idx - 60)
@@ -543,6 +568,9 @@ def search_invoice_text(query: str, k: int = DEFAULT_SEARCH_K) -> dict[str, Any]
     """
     Search raw invoice text chunks for open-ended content questions (payment terms, late fees, etc.).
     """
+    if is_postgres_backend():
+        hits = rag.search_invoice_text_with_embedder(get_workspace_context(), query=query, k=k)
+        return {"query": query, "count": len(hits), "chunks": hits}
     hits = rag.search_invoice_text(query=query, k=k)
     return {"query": query, "count": len(hits), "chunks": hits}
 
@@ -570,7 +598,7 @@ def run_ap_audit(
     Returns scope, vendors (by normalized GSTIN), chronological monthly spend (with zero months),
     GST breakdown, marketplace fees scan, anomaly rules, GL review, and not_determinable gaps.
     """
-    all_results = load_results()
+    all_results = _load_results_ws()
     valid_results = filter_valid_results(all_results)
     valid_paths = {jp for _, jp, _ in valid_results}
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import threading
 import zipfile
 from pathlib import Path
@@ -42,6 +43,40 @@ def _output_snapshot() -> tuple[tuple[str, int], ...]:
 def get_output_version() -> str:
     """Return a deterministic version string for the current output/ files."""
     return f"{OUTPUT_DIR}:{hash(_output_snapshot())}"
+
+
+def is_postgres_backend() -> bool:
+    """Return True when STORAGE_BACKEND is configured for Postgres."""
+    return (os.environ.get("STORAGE_BACKEND") or "files").strip().lower() == "postgres"
+
+
+def get_workspace_data_version(workspace_id: str = "default") -> str:
+    """Return a data-version token for cache invalidation in either storage backend."""
+    if is_postgres_backend():
+        from storage import get_repos
+        return get_repos().invoices.data_version(workspace_id)
+    return get_output_version()
+
+
+def load_workspace_results(workspace_id: str = "default") -> list[tuple[Path | None, Path, ExtractionResult]]:
+    """Load extracted invoices for the active workspace from Postgres or local files."""
+    if not is_postgres_backend():
+        return load_results()
+    from storage import get_repos
+    recs = get_repos().invoices.list_all(workspace_id)
+    entries: list[tuple[Path | None, Path, ExtractionResult]] = []
+    for rec in recs:
+        if not rec.extracted:
+            continue
+        try:
+            res = ExtractionResult(**rec.extracted)
+            if not getattr(res, "document_id", None):
+                res.document_id = rec.document_id
+            src = Path(rec.file_name) if rec.file_name else None
+            entries.append((src, Path(f"{rec.id}.json"), res))
+        except Exception as e:
+            print(f"Error loading workspace invoice {rec.id}: {e}")
+    return entries
 
 
 def invalidate_results_cache() -> None:

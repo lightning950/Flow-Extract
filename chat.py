@@ -6,6 +6,7 @@ Reuses extract.client and extract.MODEL_CHAIN.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 import logging
 import re
 import threading
@@ -17,7 +18,14 @@ from google.genai import types
 import analytics
 import extract
 import rag
-from ui_logic import filter_valid_results, get_output_version, load_results
+from ui_logic import (
+    filter_valid_results,
+    get_output_version,
+    get_workspace_data_version,
+    is_postgres_backend,
+    load_results,
+    load_workspace_results,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -124,7 +132,7 @@ def _extract_cited_doc_ids(answer_text: str) -> list[str]:
 
 def _build_workspace_context() -> str:
     """Build live workspace metadata from cached valid invoices for the system prompt."""
-    valid = filter_valid_results(load_results())
+    valid = filter_valid_results(analytics._load_results_ws())
     if not valid:
         return "\nWorkspace Context: 0 valid invoices currently loaded."
 
@@ -192,7 +200,12 @@ def _build_structured_rows(tool_calls_log: list[dict[str, Any]], tool_outputs_lo
         return []
 
     by_doc_id: dict[str, dict[str, Any]] = {}
-    for _, jp, res in load_results():
+    entries = (
+        load_workspace_results(analytics.get_workspace_context())
+        if is_postgres_backend()
+        else load_results()
+    )
+    for _, jp, res in entries:
         did = getattr(res, "document_id", None) or f"DOC-{jp.stem}"
         inv = res.invoice
         d = inv.invoice_date
@@ -534,6 +547,7 @@ def ask_invoices(
     message: str,
     history: list[dict[str, str]] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
+    workspace_id: str = "default",
 ) -> dict[str, Any]:
     """
     Execute a multi-turn Gemini tool-calling conversation over deterministic AP analytics and RAG.
@@ -546,13 +560,27 @@ def ask_invoices(
     if len(q) > MAX_QUESTION_CHARS:
         raise ValueError(f"Question is too long ({MAX_QUESTION_CHARS} character maximum). Please shorten it.")
 
+    ws_token = analytics.set_workspace_context(workspace_id)
+    try:
+        return _ask_invoices_impl(q, history=history, on_event=on_event, workspace_id=workspace_id)
+    finally:
+        analytics._CURRENT_WORKSPACE_ID.reset(ws_token)
+
+
+def _ask_invoices_impl(
+    q: str,
+    history: list[dict[str, str]] | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+    workspace_id: str = "default",
+) -> dict[str, Any]:
+
     overall_t0 = time.perf_counter()
 
     def _elapsed_ms() -> float:
         return round((time.perf_counter() - overall_t0) * 1000, 1)
 
     # 1 & 2. Workspace state checks (no Gemini call needed)
-    all_results = load_results()
+    all_results = load_workspace_results(workspace_id) if is_postgres_backend() else load_results()
     if not all_results:
         return {
             "kind": "empty_workspace",
@@ -584,27 +612,29 @@ def ask_invoices(
             "timings": [],
         }
 
-    # 3. RAG index still building
-    idx_status = rag.get_index_status()
-    if idx_status.get("in_progress"):
-        done = idx_status.get("done", 0)
-        total = idx_status.get("total", len(valid_results))
-        return {
-            "kind": "indexing",
-            "done": done,
-            "total": total,
-            "answer": f"I'm indexing {total} invoices ({done}/{total} ready). I'll run your question as soon as that finishes.",
-            "tool_calls": [],
-            "sources": [],
-            "rows": [],
-            "complete": True,
-            "total_ms": _elapsed_ms(),
-            "timings": [],
-        }
+    # 3. RAG index still building (only applies to local Chroma build_index)
+    if not is_postgres_backend():
+        idx_status = rag.get_index_status()
+        if idx_status.get("in_progress"):
+            done = idx_status.get("done", 0)
+            total = idx_status.get("total", len(valid_results))
+            return {
+                "kind": "indexing",
+                "done": done,
+                "total": total,
+                "answer": f"I'm indexing {total} invoices ({done}/{total} ready). I'll run your question as soon as that finishes.",
+                "tool_calls": [],
+                "sources": [],
+                "rows": [],
+                "complete": True,
+                "total_ms": _elapsed_ms(),
+                "timings": [],
+            }
 
     # 3.5. Answer cache lookup (only when no conversation history is passed)
     norm_q = re.sub(r"\s+", " ", q.lower())
-    cache_key: tuple[str, str] | None = (norm_q, get_output_version()) if not history else None
+    data_ver = get_workspace_data_version(workspace_id) if is_postgres_backend() else get_output_version()
+    cache_key: tuple[str, str, str] | None = (workspace_id, norm_q, data_ver) if not history else None
     if cache_key is not None:
         with _answer_cache_lock:
             cached = _answer_cache.get(cache_key)
@@ -756,7 +786,10 @@ def ask_invoices(
                 results_with_timing = [_run_single_tool(fn_name, fn_args)]
             else:
                 with ThreadPoolExecutor(max_workers=min(len(parsed_calls), 6)) as pool:
-                    futures = [pool.submit(_run_single_tool, name, args) for name, args in parsed_calls]
+                    futures = [
+                        pool.submit(contextvars.copy_context().run, _run_single_tool, name, args)
+                        for name, args in parsed_calls
+                    ]
                     results_with_timing = [f.result() for f in futures]
 
             response_parts: list[types.Part] = []
