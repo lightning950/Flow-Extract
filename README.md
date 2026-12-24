@@ -9,7 +9,7 @@ Most invoice OCR demos stop at *"look, the model returned JSON."* In real Accoun
 **FlowExtract** is a full-stack AP invoice processing and review studio built around a simple rule: **LLMs extract, Python verifies, and humans only touch the exceptions.**
 
 ![FlowExtract AP Studio Workspace](docs/screenshots/review-workspace.jpg)
-*The 3-pane AP Studio: month-grouped document queue on the left, live PDF/image/email preview in the center, and inline audit & validation controls on the right.*
+*The 3-pane AP Studio: month-grouped document queue on the left, live PDF/image/email preview in the center, and inline audit & validation controls on the right. (Personal names, phone numbers, and addresses in the screenshots are blurred for privacy.)*
 
 ---
 
