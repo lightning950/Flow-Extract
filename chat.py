@@ -188,6 +188,51 @@ def _build_structured_rows(tool_calls_log: list[dict[str, Any]], tool_outputs_lo
     return [by_doc_id[did] for did in doc_ids if did in by_doc_id]
 
 
+def _build_outcome(tool_calls_log: list[dict[str, Any]], tool_outputs_log: list[Any]) -> dict[str, Any] | None:
+    """
+    Derive additive structured outcome ({type: 'matched'|'review'|null, fields, count, doc_ids, kind?})
+    from deterministic tool results only (never from model prose).
+    """
+    matched_candidate: dict[str, Any] | None = None
+
+    for tc, out in zip(tool_calls_log, tool_outputs_log):
+        if not isinstance(out, dict):
+            continue
+        name = tc.get("name")
+        if name == "check_line_item_totals":
+            checked = int(out.get("checked_count") or 0)
+            mismatches = int(out.get("mismatch_count") or 0)
+            doc_ids = list(out.get("doc_ids") or [])
+            if mismatches > 0:
+                return {
+                    "type": "review",
+                    "fields": ["line_items", "subtotal", "total"],
+                    "count": mismatches,
+                    "doc_ids": doc_ids,
+                    "kind": "line_item_mismatch",
+                }
+            if checked > 0:
+                matched_candidate = {
+                    "type": "matched",
+                    "fields": ["line_items", "subtotal", "total"],
+                    "count": checked,
+                    "doc_ids": [],
+                }
+        elif name == "list_exceptions":
+            cnt = int(out.get("count") or 0)
+            doc_ids = list(out.get("doc_ids") or [])
+            if cnt > 0:
+                return {
+                    "type": "review",
+                    "fields": ["validation_issues"],
+                    "count": cnt,
+                    "doc_ids": doc_ids,
+                    "kind": out.get("kind") or "exceptions",
+                }
+
+    return matched_candidate
+
+
 def _call_model_turn(contents: list[Any], config: types.GenerateContentConfig):
     """Run one Gemini turn across MODEL_CHAIN with transient retry handling."""
     if extract.client is None:
@@ -450,6 +495,7 @@ def ask_invoices(message: str, history: list[dict[str, str]] | None = None) -> d
                     "tool_calls": tool_calls_log,
                     "sources": _extract_cited_doc_ids(answer_text),
                     "rows": _build_structured_rows(tool_calls_log, tool_outputs_log) if kind == "answer" else [],
+                    "outcome": _build_outcome(tool_calls_log, tool_outputs_log) if kind == "answer" else None,
                     "complete": True,
                     "total_ms": total_ms,
                     "timings": timings,

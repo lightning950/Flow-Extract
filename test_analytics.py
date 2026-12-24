@@ -318,6 +318,44 @@ class TestAnalyticsAndRag(unittest.TestCase):
         self.assertNotIn("Traceback", res_err["answer"])
         self.assertEqual(r_ok2.document_id, "DOC-0003")
 
+    def test_chat_outcome_field_mapping(self):
+        import chat
+
+        # Matched when check_line_item_totals has checked_count > 0 and mismatch_count == 0
+        matched = chat._build_outcome(
+            [{"name": "check_line_item_totals", "args": {}}],
+            [{"checked_count": 11, "mismatch_count": 0, "doc_ids": []}],
+        )
+        self.assertEqual(
+            matched,
+            {"type": "matched", "fields": ["line_items", "subtotal", "total"], "count": 11, "doc_ids": []},
+        )
+
+        # Review when mismatch_count > 0
+        rev_lt = chat._build_outcome(
+            [{"name": "check_line_item_totals", "args": {}}],
+            [{"checked_count": 11, "mismatch_count": 2, "doc_ids": ["DOC-0003", "DOC-0008"]}],
+        )
+        self.assertEqual(rev_lt["type"], "review")
+        self.assertEqual(rev_lt["count"], 2)
+        self.assertEqual(rev_lt["doc_ids"], ["DOC-0003", "DOC-0008"])
+
+        # Review when list_exceptions is non-empty
+        rev_ex = chat._build_outcome(
+            [{"name": "list_exceptions", "args": {"kind": "needs_review"}}],
+            [{"kind": "needs_review", "count": 1, "doc_ids": ["DOC-0004"]}],
+        )
+        self.assertEqual(rev_ex["type"], "review")
+        self.assertEqual(rev_ex["kind"], "needs_review")
+        self.assertEqual(rev_ex["doc_ids"], ["DOC-0004"])
+
+        # None when no comparison/exception tool ran
+        none_out = chat._build_outcome(
+            [{"name": "get_spend_summary", "args": {}}],
+            [{"groups": []}],
+        )
+        self.assertIsNone(none_out)
+
 
 if __name__ == "__main__":
     unittest.main()

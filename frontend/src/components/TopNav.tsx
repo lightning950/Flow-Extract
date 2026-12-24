@@ -3,6 +3,7 @@ import type { KPIs } from '../types';
 import type { BulkUploadState } from '../utils/uploadQueue';
 import { exportExcel } from '../api/client';
 import { getExportButtonState } from '../utils/exportState';
+import { Arc } from './Arc';
 
 interface TopNavProps {
   kpis: KPIs | null;
@@ -234,20 +235,13 @@ export const TopNav: React.FC<TopNavProps> = ({
       <div className="nav-right">
         <button
           type="button"
-          className="btn btn-secondary btn-sm"
+          className="btn btn-secondary btn-sm nav-arc-btn"
           onClick={onOpenChat}
-          title="Ask questions about your invoices"
+          aria-label="Open Arc chat"
+          title="Ask Arc about your invoices"
         >
-          <svg viewBox="0 0 16 16" aria-hidden="true" width="14" height="14">
-            <path
-              d="M2.5 3.5h11a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H6l-3.5 2.5V4.5a1 1 0 0 1 1-1z"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.4"
-              strokeLinejoin="round"
-            />
-          </svg>
-          <span>Ask your invoices</span>
+          <Arc state="ready" size="header" interactive className="nav-arc-avatar" />
+          <span>Ask Arc</span>
         </button>
 
         {/* Export Excel (.xlsx) Action Button */}

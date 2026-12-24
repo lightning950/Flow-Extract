@@ -135,12 +135,13 @@ export const uploadInvoiceFile = async (file: File): Promise<InvoiceDetailRespon
 
 export const askInvoices = async (
   message: string,
-  history: Array<{ role: string; content: string }> = []
+  history: Array<{ role: string; content: string }> = [],
+  signal?: AbortSignal
 ): Promise<ChatResponse> => {
   const { data } = await api.post<ChatResponse>(
     '/chat',
     { message, history },
-    { timeout: 60000 }
+    { timeout: 60000, signal }
   );
   return data;
 };

@@ -15,7 +15,9 @@ import {
   resolvePendingChatMessage,
   shouldShowSourcesRow,
 } from '../utils/askPanel';
-import { AssistantAvatar } from './AssistantAvatar';
+import { isNetworkOfflineError, useArcState, type ArcState } from '../utils/arcState';
+import { Arc } from './Arc';
+import { ArcStatus } from './ArcStatus';
 import LatticeLoader from './LatticeLoader';
 
 export interface AskWorkspaceMeta {
@@ -98,9 +100,34 @@ export const AskPanel: React.FC<AskPanelProps> = ({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [lastQuestion, setLastQuestion] = useState<string | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const requestIdRef = useRef(0);
+
+  const {
+    arcState,
+    isOnline,
+    lastOutcome,
+    setIsFocused,
+    beginRequest,
+    completeRequest,
+    failRequest,
+    cancelRequest,
+    setForcedState,
+  } = useArcState();
+
+  // Dev-only state override hook for visual verification (excluded from production builds)
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    const w = window as unknown as { __ARC_FORCE_STATE__?: (s: ArcState | null) => void };
+    w.__ARC_FORCE_STATE__ = (s: ArcState | null) => setForcedState(s);
+    return () => {
+      delete w.__ARC_FORCE_STATE__;
+    };
+  }, [setForcedState]);
 
   const workspaceState = workspaceMeta
     ? deriveAskWorkspaceState(workspaceMeta.totalInvoices, workspaceMeta.validCount)
@@ -115,6 +142,7 @@ export const AskPanel: React.FC<AskPanelProps> = ({
   useEffect(() => {
     return () => {
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+      abortRef.current?.abort();
     };
   }, []);
 
@@ -134,23 +162,36 @@ export const AskPanel: React.FC<AskPanelProps> = ({
   const runRequestForAssistantId = async (
     q: string,
     assistantId: string,
+    reqId: number,
     historyPayload: Array<{ role: 'user' | 'assistant'; content: string }>
   ) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     try {
-      const res = await askInvoices(q, historyPayload);
+      const res = await askInvoices(q, historyPayload, controller.signal);
+      if (reqId !== requestIdRef.current || controller.signal.aborted) return;
+
       setMessages((prev) => resolvePendingChatMessage(prev, assistantId, res, q));
       if (res.kind === 'indexing') {
         retryTimerRef.current = setTimeout(() => {
-          void runRequestForAssistantId(q, assistantId, historyPayload);
+          void runRequestForAssistantId(q, assistantId, reqId, historyPayload);
         }, 1200);
         return;
       }
+      completeRequest(res);
       setIsLoading(false);
     } catch (err: any) {
-      const detail =
-        err?.response?.data?.detail ||
-        err?.message ||
-        'Could not complete the request. Please click Retry.';
+      if (reqId !== requestIdRef.current || controller.signal.aborted) return;
+      const navOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+      const offline = isNetworkOfflineError(err, navOnline);
+      const detail = offline
+        ? 'You appear to be offline. Your draft and question are preserved.'
+        : err?.response?.data?.detail ||
+          err?.message ||
+          'Could not complete the request. Please click Retry.';
+      failRequest(err);
       setMessages((prev) => failPendingChatMessage(prev, assistantId, detail, q));
       setIsLoading(false);
     }
@@ -160,6 +201,15 @@ export const AskPanel: React.FC<AskPanelProps> = ({
     const q = questionText.trim();
     if (!q || isLoading || isEmptyWorkspace || q.length > MAX_QUESTION_CHARS) return;
 
+    setLastQuestion(q);
+
+    // If currently offline, preserve draft and show offline state without firing a request
+    if (!isOnline) {
+      failRequest(new Error('Network Error'));
+      return;
+    }
+
+    const reqId = ++requestIdRef.current;
     const now = Date.now();
     const userId = `u-${now}`;
     const assistantId = `a-${now}-${Math.random().toString(36).slice(2, 6)}`;
@@ -174,7 +224,8 @@ export const AskPanel: React.FC<AskPanelProps> = ({
       setInput('');
     }
     setIsLoading(true);
-    await runRequestForAssistantId(q, assistantId, historyPayload);
+    beginRequest();
+    await runRequestForAssistantId(q, assistantId, reqId, historyPayload);
   };
 
   const linkifyDocIds = (children: React.ReactNode): React.ReactNode => {
@@ -202,77 +253,13 @@ export const AskPanel: React.FC<AskPanelProps> = ({
     });
   };
 
-  const renderSystemHeader = (msg: ChatMessage) => {
-    if (msg.loaderStatus === 'working' && !msg.content) {
-      return (
-        <div className="chat-system-row">
-          <AssistantAvatar expression="thinking" size={24} />
-          <div className="chat-msg-loader">
-            <LatticeLoader
-              status="working"
-              grid={3}
-              pattern="orbit"
-              shape="square"
-              cellSize={5}
-              gap={2}
-              fontSize={13}
-              glow={false}
-              showTimer
-              label="Thinking"
-              doneLabel="Done in"
-              errorLabel="Failed after"
-              doneColor="var(--ok-fg)"
-              errorColor="var(--err-fg)"
-            />
-          </div>
-        </div>
-      );
-    }
-
+  const renderMessageLoader = (msg: ChatMessage) => {
     if (msg.kind === 'indexing') {
       return (
         <div className="chat-system-row">
-          <AssistantAvatar expression="thinking" size={24} />
           <span className="chat-indexing-text">
             Indexing {msg.total ?? 0} invoices...
           </span>
-        </div>
-      );
-    }
-
-    const isSystemKind =
-      msg.kind === 'empty_workspace' ||
-      msg.kind === 'no_valid_invoices' ||
-      msg.kind === 'off_topic' ||
-      msg.kind === 'no_results' ||
-      msg.kind === 'error';
-
-    if (isSystemKind) {
-      const expr =
-        msg.kind === 'error' || msg.kind === 'no_valid_invoices' ? 'concerned' : 'neutral';
-      return (
-        <div className="chat-system-row">
-          <AssistantAvatar expression={expr} size={24} />
-          {msg.loaderStatus && (
-            <div className="chat-msg-loader">
-              <LatticeLoader
-                status={msg.loaderStatus}
-                grid={3}
-                pattern="orbit"
-                shape="square"
-                cellSize={5}
-                gap={2}
-                fontSize={13}
-                glow={false}
-                showTimer
-                label="Thinking"
-                doneLabel="Done in"
-                errorLabel={msg.complete === false ? 'Stopped after' : 'Failed after'}
-                doneColor="var(--ok-fg)"
-                errorColor={msg.complete === false ? 'var(--warn-fg)' : 'var(--err-fg)'}
-              />
-            </div>
-          )}
         </div>
       );
     }
@@ -306,14 +293,29 @@ export const AskPanel: React.FC<AskPanelProps> = ({
   return (
     <div className="ask-panel" hidden={!isActive}>
       <div className="ask-panel-head">
-        <h3 className="ask-panel-title">Ask your invoices</h3>
+        <div className="arc-header-row">
+          <Arc state={arcState} size="header" />
+          <div className="arc-header-text">
+            <h3 className="ask-panel-title">Arc</h3>
+            <ArcStatus
+              status={lastOutcome}
+              onOpenDocId={onSelectDocId}
+              onShowReview={() => onShowQueueTab?.('NEEDS_REVIEW')}
+              onRetry={() => {
+                const q = lastQuestion || input.trim();
+                if (q) void sendQuestion(q);
+              }}
+              canRetry={Boolean(lastQuestion || input.trim())}
+            />
+          </div>
+        </div>
       </div>
 
       <div className="ask-panel-body" ref={scrollRef}>
         {messages.length === 0 ? (
           workspaceState === 'empty_workspace' ? (
             <div className="chat-empty chat-system-card">
-              <AssistantAvatar expression="neutral" size={30} />
+              <Arc state={arcState} size="welcome" />
               <h4 className="chat-empty-title">No invoices yet</h4>
               <p className="chat-empty-desc">
                 Import PDF or image invoices to start asking questions about spend, tax, and review items.
@@ -330,7 +332,7 @@ export const AskPanel: React.FC<AskPanelProps> = ({
             </div>
           ) : workspaceState === 'no_valid_invoices' ? (
             <div className="chat-empty chat-system-card">
-              <AssistantAvatar expression="concerned" size={30} />
+              <Arc state={arcState} size="welcome" />
               <h4 className="chat-empty-title">No valid invoices to analyze</h4>
               <p className="chat-empty-desc">
                 {workspaceMeta?.rejectedCount ?? 0} rejected and {workspaceMeta?.duplicateCount ?? 0} duplicate invoices are currently excluded.
@@ -358,8 +360,8 @@ export const AskPanel: React.FC<AskPanelProps> = ({
             </div>
           ) : (
             <div className="chat-empty">
-              <div className="chat-welcome-head">
-                <AssistantAvatar expression="neutral" size={28} />
+              <div className="chat-welcome-hero">
+                <Arc state={arcState} size="welcome" interactive />
                 <p className="chat-welcome-line">
                   {workspaceMeta
                     ? `Ask anything about your ${workspaceMeta.validCount} ${workspaceMeta.validCount === 1 ? 'invoice' : 'invoices'}`
@@ -387,7 +389,7 @@ export const AskPanel: React.FC<AskPanelProps> = ({
                 key={msg.id}
                 className={`chat-msg ${msg.role === 'user' ? 'user' : 'assistant'}${msg.error ? ' error' : ''}${msg.complete === false && !msg.error ? ' incomplete' : ''}`}
               >
-                {msg.role === 'assistant' && renderSystemHeader(msg)}
+                {msg.role === 'assistant' && renderMessageLoader(msg)}
 
                 {msg.content && msg.kind !== 'indexing' && (
                   <div className="chat-msg-text">
@@ -522,6 +524,8 @@ export const AskPanel: React.FC<AskPanelProps> = ({
             placeholder={isEmptyWorkspace ? 'Import an invoice to start asking' : 'Ask a question about your invoices...'}
             value={input}
             onChange={(e) => setInput(e.target.value)}
+            onFocus={() => setIsFocused(true)}
+            onBlur={() => setIsFocused(false)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
@@ -540,13 +544,28 @@ export const AskPanel: React.FC<AskPanelProps> = ({
             </span>
           )}
         </div>
-        <button
-          type="submit"
-          className="btn btn-primary btn-sm"
-          disabled={isLoading || isEmptyWorkspace || !input.trim() || charState.isOverLimit}
-        >
-          Ask
-        </button>
+        {isLoading ? (
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => {
+              requestIdRef.current++;
+              abortRef.current?.abort();
+              cancelRequest();
+              setIsLoading(false);
+            }}
+          >
+            Stop
+          </button>
+        ) : (
+          <button
+            type="submit"
+            className="btn btn-primary btn-sm"
+            disabled={isEmptyWorkspace || !input.trim() || charState.isOverLimit}
+          >
+            Ask
+          </button>
+        )}
       </form>
     </div>
   );

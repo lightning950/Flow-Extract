@@ -191,12 +191,21 @@ export type ChatResponseKind =
   | 'no_results'
   | 'error';
 
+export interface ChatOutcome {
+  type: 'matched' | 'review' | null;
+  fields: string[];
+  count: number;
+  doc_ids: string[];
+  kind?: string;
+}
+
 export interface ChatResponse {
   kind?: ChatResponseKind;
   answer: string;
   tool_calls: ChatToolCall[];
   sources: string[];
   rows?: ChatRow[];
+  outcome?: ChatOutcome | null;
   complete?: boolean;
   total_ms?: number;
   counts?: { rejected: number; duplicates: number };
