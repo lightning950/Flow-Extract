@@ -242,6 +242,33 @@ def run_audit_eval() -> None:
         print(f"  [FAIL] Audit ERROR: {e}")
 
 
+def run_sorted_list_eval() -> None:
+    """
+    Evaluate sorted-list routing and exact Python-computed row order against filter_valid_results().
+    """
+    valid = filter_valid_results(load_results())
+    expected_sorted = sorted(
+        valid,
+        key=lambda item: (-(item[2].invoice.total or 0.0), item[2].document_id or ""),
+    )
+    expected_ids = [item[2].document_id for item in expected_sorted]
+
+    q = "list all invoices sorted descending by total with subtotal and tax breakdown"
+    print("\n=== Sorted List Eval (1 question) ===")
+    try:
+        res = chat.ask_invoices(q)
+        tools = [tc["name"] for tc in res.get("tool_calls", [])]
+        got_ids = [r.get("document_id") for r in (res.get("rows") or [])]
+        ok = bool(res.get("complete")) and tools == ["find_invoices"] and got_ids == expected_ids
+        status = "PASS" if ok else "FAIL"
+        print(
+            f"  [{status}] Sorted list ({res.get('total_ms', 0):.0f}ms, tools={tools}, "
+            f"order_match={got_ids == expected_ids})"
+        )
+    except Exception as e:
+        print(f"  [FAIL] Sorted list ERROR: {e}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Evaluate RAG retrieval and analytics tool routing.")
     parser.add_argument("--skip-chat", action="store_true", help="Skip live Gemini tool-routing checks.")
@@ -252,3 +279,4 @@ if __name__ == "__main__":
         run_exhaustive_eval()
         run_compound_eval()
         run_audit_eval()
+        run_sorted_list_eval()

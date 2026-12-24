@@ -421,10 +421,15 @@ def find_invoices(
     max_amount: Optional[float] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
+    sort_by: Optional[str] = None,
+    order: str = "desc",
+    limit: Optional[int] = None,
 ) -> dict[str, Any]:
     """
     Search valid (non-rejected, non-duplicate) invoices by vendor substring, GL category,
-    excluded GL category, currency, amount range, or date range (YYYY-MM-DD).
+    excluded GL category, currency, amount range, or date range (YYYY-MM-DD),
+    with deterministic Python sorting (sort_by: 'total'|'date'|'vendor'|'subtotal'|'tax_total'|'invoice_number',
+    order: 'asc'|'desc', limit: optional int). Ties break by doc_id ascending.
     """
     valid = filter_valid_results(load_results())
     found: list[dict[str, Any]] = []
@@ -443,25 +448,67 @@ def find_invoices(
         curr = (inv.currency or "INR").upper()
         if currency and currency.upper() != curr:
             continue
-        tot = inv.total or 0.0
+        tot = round(inv.total or 0.0, 2)
         if min_amount is not None and tot < min_amount:
             continue
         if max_amount is not None and tot > max_amount:
             continue
 
+        did = _doc_id_for(jp, res)
         found.append({
-            "document_id": _doc_id_for(jp, res),
+            "doc_id": did,
+            "document_id": did,
             "invoice_id": jp.stem,
             "vendor": inv.vendor_name or "Unknown Vendor",
             "invoice_number": inv.invoice_number or "",
             "date": _date_iso(inv),
             "currency": curr,
             "gl_category": cat,
+            "subtotal": round(inv.subtotal or 0.0, 2),
+            "cgst": round(inv.cgst or 0.0, 2),
+            "sgst": round(inv.sgst or 0.0, 2),
+            "igst": round(inv.igst or 0.0, 2),
+            "tax_total": round(inv.tax or 0.0, 2),
             "total": tot,
             "needs_review": res.needs_review,
         })
 
-    return {"count": len(found), "doc_ids": [f["document_id"] for f in found], "invoices": found[:25]}
+    # Stable tie-breaker: doc_id ascending
+    found.sort(key=lambda r: r["doc_id"])
+
+    sort_field = (sort_by or "").strip().lower()
+    if sort_field in {"total", "subtotal", "tax_total", "date", "vendor", "invoice_number"}:
+        reverse = (order or "desc").strip().lower() != "asc"
+        if sort_field in {"total", "subtotal", "tax_total"}:
+            found.sort(key=lambda r: float(r.get(sort_field) or 0.0), reverse=reverse)
+        else:
+            found.sort(key=lambda r: str(r.get(sort_field) or "").lower(), reverse=reverse)
+
+    if limit is not None and limit > 0:
+        sliced = found[: int(limit)]
+    else:
+        sliced = found
+
+    totals = {
+        "count": len(sliced),
+        "subtotal": round(sum(r["subtotal"] for r in sliced), 2),
+        "cgst": round(sum(r["cgst"] for r in sliced), 2),
+        "sgst": round(sum(r["sgst"] for r in sliced), 2),
+        "igst": round(sum(r["igst"] for r in sliced), 2),
+        "tax_total": round(sum(r["tax_total"] for r in sliced), 2),
+        "total": round(sum(r["total"] for r in sliced), 2),
+        "currency": sliced[0]["currency"] if sliced and len({r["currency"] for r in sliced}) == 1 else "MIXED",
+    }
+
+    return {
+        "count": len(sliced),
+        "total_matching": len(found),
+        "sort_by": sort_field or None,
+        "order": "asc" if (order or "desc").strip().lower() == "asc" else "desc",
+        "doc_ids": [f["doc_id"] for f in sliced],
+        "invoices": sliced,
+        "totals": totals,
+    }
 
 
 def find_text_exact(term: str) -> dict[str, Any]:
@@ -545,16 +592,6 @@ def run_ap_audit(
             date_out_ids.append(_doc_id_for(jp, res))
 
     included_ids = [_doc_id_for(jp, res) for _, jp, res in included]
-
-    # Detect any gaps in DOC-XXXX sequence across all results
-    import re as _re
-    doc_nums: set[int] = set()
-    for _, jp, res in all_results:
-        m = _re.match(r"^DOC-(\d+)$", _doc_id_for(jp, res))
-        if m:
-            doc_nums.add(int(m.group(1)))
-    max_doc_num = max(doc_nums) if doc_nums else 0
-    missing_doc_ids = [f"DOC-{n:04d}" for n in range(1, max_doc_num + 1) if n not in doc_nums]
 
     # 1. Vendors grouped by normalized GSTIN
     vendor_groups: dict[str, dict[str, Any]] = {}
@@ -1008,8 +1045,6 @@ def run_ap_audit(
             "total_spend": total_spend,
             "total_tax": round(sum((res.invoice.tax or 0.0) for _, _, res in included), 2),
             "included_doc_ids": included_ids,
-            "missing_doc_ids": missing_doc_ids,
-            "doc_id_range": f"DOC-0001..DOC-{max_doc_num:04d}" if max_doc_num else "",
             "rejected": {"count": len(rejected_ids), "doc_ids": rejected_ids},
             "duplicates": {"count": len(duplicate_ids), "doc_ids": duplicate_ids},
             "outside_date_range": {"count": len(date_out_ids), "doc_ids": date_out_ids},

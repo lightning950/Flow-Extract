@@ -13,6 +13,7 @@ import {
   resolvePendingChatMessage,
   shouldShowSourcesRow,
   shouldShowTrailingTable,
+  sortChatRows,
   toggleAskTab,
 } from './askPanel.ts';
 import fs from 'node:fs';
@@ -171,5 +172,16 @@ describe('askPanel helpers', () => {
     assert.ok(reportSrc.includes('fees: false'));
     assert.ok(reportSrc.includes('anomalies: false'));
     assert.ok(reportSrc.includes('notDeterminable: false'));
+  });
+
+  it('sortChatRows preserves tool order when sortKey is null and sorts stably by key with doc_id tie-break', () => {
+    const rows = [
+      { document_id: 'DOC-0003', invoice_id: '2', vendor: 'B', date: '2026-08-12', total: 500, currency: 'INR' },
+      { document_id: 'DOC-0002', invoice_id: '1', vendor: 'A', date: '2026-09-03', total: 500, currency: 'INR' },
+      { document_id: 'DOC-0001', invoice_id: '12', vendor: 'C', date: '2026-03-01', total: 949, currency: 'INR' },
+    ];
+    assert.deepEqual(sortChatRows(rows, null, 'desc').map((r) => r.document_id), ['DOC-0003', 'DOC-0002', 'DOC-0001']);
+    assert.deepEqual(sortChatRows(rows, 'total', 'desc').map((r) => r.document_id), ['DOC-0001', 'DOC-0002', 'DOC-0003']);
+    assert.deepEqual(sortChatRows(rows, 'total', 'asc').map((r) => r.document_id), ['DOC-0002', 'DOC-0003', 'DOC-0001']);
   });
 });

@@ -66,7 +66,9 @@ Tool selection rules:
 - Off-topic rule: If the user's question is NOT about the imported invoices, vendors, taxes, line items, or AP review data, reply with ONE short sentence stating that this tool only answers questions about the imported invoices, and give 2 example questions. Do NOT call any tools and do NOT answer general-knowledge questions.
 - For multi-part questions, call all independent tools in parallel in a single turn to minimize round-trips.
 - Always cite Document IDs (e.g. DOC-0001) when referring to specific invoices, and when a list tool returns a count, state the count in your answer.
-- When returning a list of invoices, keep your text summary brief (the UI automatically renders the full structured table of matching invoices below your answer).
+- Use find_invoices(sort_by=..., order=..., limit=...) for ANY "sort", "top N", "highest", "lowest", "largest", or "ranked" question. NEVER sort rows in prose.
+- Always state the exact document count (e.g. "11 documents") and NEVER imply a continuous range of IDs (never write "DOC-0001 through DOC-0012").
+- When a tool returns invoice rows (find_invoices, find_text_exact, list_exceptions, get_tax_breakdown, check_line_item_totals), the UI automatically renders the full table with totals. Do NOT repeat the rows, amounts, or Doc IDs in prose — write ONLY 1-2 sentences stating what was listed, the sort order used, the count, and the grand total from the tool.
 - If the tools return no matching records or empty chunks, say so clearly.
 - Keep answers concise, plain, and factual."""
 
@@ -183,14 +185,68 @@ def _build_structured_rows(tool_calls_log: list[dict[str, Any]], tool_outputs_lo
         date_str = d.isoformat() if hasattr(d, "isoformat") else (str(d) if d else "")
         by_doc_id[did] = {
             "document_id": did,
+            "doc_id": did,
             "invoice_id": jp.stem,
+            "invoice_number": inv.invoice_number or "",
             "vendor": inv.vendor_name or "Unknown Vendor",
             "date": date_str,
-            "total": inv.total,
+            "subtotal": round(inv.subtotal or 0.0, 2),
+            "cgst": round(inv.cgst or 0.0, 2),
+            "sgst": round(inv.sgst or 0.0, 2),
+            "igst": round(inv.igst or 0.0, 2),
+            "tax_total": round(inv.tax or 0.0, 2),
+            "total": round(inv.total or 0.0, 2) if inv.total is not None else None,
             "currency": (inv.currency or "INR").upper(),
         }
 
     return [by_doc_id[did] for did in doc_ids if did in by_doc_id]
+
+
+def _build_rows_totals(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not rows:
+        return None
+    currencies = {str(r.get("currency") or "INR").upper() for r in rows}
+    curr = next(iter(currencies)) if len(currencies) == 1 else "MIXED"
+    return {
+        "count": len(rows),
+        "subtotal": round(sum(float(r.get("subtotal") or 0.0) for r in rows), 2),
+        "cgst": round(sum(float(r.get("cgst") or 0.0) for r in rows), 2),
+        "sgst": round(sum(float(r.get("sgst") or 0.0) for r in rows), 2),
+        "igst": round(sum(float(r.get("igst") or 0.0) for r in rows), 2),
+        "tax_total": round(sum(float(r.get("tax_total") or 0.0) for r in rows), 2),
+        "total": round(sum(float(r.get("total") or 0.0) for r in rows), 2),
+        "currency": curr,
+    }
+
+
+def _guard_duplicate_prose(
+    answer_text: str,
+    rows: list[dict[str, Any]],
+    rows_totals: dict[str, Any] | None,
+    tool_calls_log: list[dict[str, Any]],
+) -> str:
+    """If the model repeats 3+ Doc IDs that are already in the returned rows, replace with a one-line summary."""
+    if not rows or len(rows) < 3:
+        return answer_text
+    row_ids = {r.get("document_id") for r in rows if r.get("document_id")}
+    cited = [did for did in _extract_cited_doc_ids(answer_text) if did in row_ids]
+    if len(cited) < 3:
+        return answer_text
+
+    sort_desc = ""
+    for tc in tool_calls_log:
+        if tc.get("name") == "find_invoices":
+            args = tc.get("args") or {}
+            if args.get("sort_by"):
+                sort_desc = f", sorted {args.get('order', 'desc')} by {args.get('sort_by')}"
+                break
+
+    cnt = len(rows)
+    if rows_totals and rows_totals.get("currency") != "MIXED":
+        curr = rows_totals["currency"]
+        tot = rows_totals["total"]
+        return f"Listed {cnt} documents{sort_desc} (grand total {curr} {tot:,.2f}); see the table below."
+    return f"Listed {cnt} documents{sort_desc}; see the table below."
 
 
 def _build_report(tool_calls_log: list[dict[str, Any]], tool_outputs_log: list[Any]) -> dict[str, Any] | None:
@@ -518,12 +574,17 @@ def ask_invoices(message: str, history: list[dict[str, str]] | None = None) -> d
                 total_ms = _elapsed_ms()
                 logger.info("ask_invoices completed (%s) in %.1fms (%d tool calls)", kind, total_ms, len(tool_calls_log))
                 report_obj = _build_report(tool_calls_log, tool_outputs_log) if kind == "answer" else None
+                rows_obj = _build_structured_rows(tool_calls_log, tool_outputs_log) if kind == "answer" else []
+                rows_totals = _build_rows_totals(rows_obj) if rows_obj else None
+                if kind == "answer" and rows_obj:
+                    answer_text = _guard_duplicate_prose(answer_text, rows_obj, rows_totals, tool_calls_log)
                 return {
                     "kind": kind,
                     "answer": answer_text,
                     "tool_calls": tool_calls_log,
                     "sources": _extract_cited_doc_ids(answer_text),
-                    "rows": _build_structured_rows(tool_calls_log, tool_outputs_log) if kind == "answer" else [],
+                    "rows": rows_obj,
+                    "rows_totals": rows_totals,
                     "report": report_obj,
                     "outcome": _build_outcome(tool_calls_log, tool_outputs_log) if kind == "answer" else None,
                     "complete": True,

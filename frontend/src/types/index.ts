@@ -174,10 +174,28 @@ export interface ChatToolCall {
 
 export interface ChatRow {
   document_id: string;
+  doc_id?: string;
   invoice_id: string;
+  invoice_number?: string;
   vendor: string;
   date: string;
+  subtotal?: number;
+  cgst?: number;
+  sgst?: number;
+  igst?: number;
+  tax_total?: number;
   total: number | null;
+  currency: string;
+}
+
+export interface ChatRowsTotals {
+  count: number;
+  subtotal: number;
+  cgst: number;
+  sgst: number;
+  igst: number;
+  tax_total: number;
+  total: number;
   currency: string;
 }
 
@@ -205,6 +223,7 @@ export interface ChatResponse {
   tool_calls: ChatToolCall[];
   sources: string[];
   rows?: ChatRow[];
+  rows_totals?: ChatRowsTotals | null;
   report?: Record<string, any> | null;
   outcome?: ChatOutcome | null;
   complete?: boolean;
@@ -223,6 +242,7 @@ export interface ChatMessage {
   toolCalls?: ChatToolCall[];
   sources?: string[];
   rows?: ChatRow[];
+  rowsTotals?: ChatRowsTotals | null;
   report?: Record<string, any> | null;
   error?: boolean;
   complete?: boolean;

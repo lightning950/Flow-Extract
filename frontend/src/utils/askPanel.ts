@@ -47,6 +47,41 @@ export function buildDynamicStarterPrompts(
   ];
 }
 
+export type ChatTableSortKey =
+  | 'document_id'
+  | 'invoice_number'
+  | 'vendor'
+  | 'date'
+  | 'subtotal'
+  | 'cgst'
+  | 'sgst'
+  | 'igst'
+  | 'tax_total'
+  | 'total';
+
+export function sortChatRows(
+  rows: ChatRow[],
+  sortKey: ChatTableSortKey | null,
+  sortOrder: 'asc' | 'desc'
+): ChatRow[] {
+  if (!sortKey) return rows;
+  const copy = [...rows];
+  const numericKeys = new Set<ChatTableSortKey>(['subtotal', 'cgst', 'sgst', 'igst', 'tax_total', 'total']);
+  copy.sort((a, b) => {
+    let cmp = 0;
+    if (numericKeys.has(sortKey)) {
+      cmp = Number(a[sortKey] ?? 0) - Number(b[sortKey] ?? 0);
+    } else {
+      cmp = String(a[sortKey] ?? '').localeCompare(String(b[sortKey] ?? ''), undefined, { sensitivity: 'base' });
+    }
+    if (cmp === 0) {
+      return a.document_id.localeCompare(b.document_id);
+    }
+    return sortOrder === 'asc' ? cmp : -cmp;
+  });
+  return copy;
+}
+
 export function getVisibleChatRows(
   rows: ChatRow[] | undefined,
   showAll: boolean
@@ -117,6 +152,7 @@ export function resolvePendingChatMessage(
           toolCalls: res.tool_calls,
           sources: res.sources,
           rows: !isErr && isComplete && kind === 'answer' && !res.report ? res.rows : [],
+          rowsTotals: !isErr && isComplete && kind === 'answer' && !res.report ? (res.rows_totals ?? null) : null,
           report: !isErr && isComplete && kind === 'answer' ? (res.report ?? null) : null,
           error: isErr,
           complete: isComplete,

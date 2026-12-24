@@ -395,9 +395,20 @@ def _reserve_upload_slot(base_stem: str, ext: str) -> tuple[str, Path, str, int]
         _reserved_stems.add(target_stem)
 
         max_disk = _max_existing_doc_num()
+        seq_file = OUTPUT_DIR / ".doc_seq"
+        max_seq = 0
+        if seq_file.exists():
+            try:
+                max_seq = int(seq_file.read_text(encoding="utf-8").strip() or "0")
+            except Exception:
+                max_seq = 0
         max_reserved = max(_reserved_doc_nums) if _reserved_doc_nums else 0
-        next_num = max(max_disk, max_reserved) + 1
+        next_num = max(max_disk, max_seq, max_reserved) + 1
         _reserved_doc_nums.add(next_num)
+        try:
+            seq_file.write_text(str(next_num), encoding="utf-8")
+        except Exception:
+            pass
         doc_id = f"DOC-{next_num:04d}"
 
         return target_stem, target_sample_path, doc_id, next_num

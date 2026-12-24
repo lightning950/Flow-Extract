@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import type { ChatMessage, ChatRow } from '../types';
+import type { ChatMessage, ChatRow, ChatRowsTotals } from '../types';
 import { askInvoices } from '../api/client';
 import { formatDisplayDate, formatMoney } from '../utils/format';
 import {
@@ -15,6 +15,8 @@ import {
   resolvePendingChatMessage,
   shouldShowSourcesRow,
   shouldShowTrailingTable,
+  sortChatRows,
+  type ChatTableSortKey,
 } from '../utils/askPanel';
 import { isNetworkOfflineError, useArcState, type ArcState } from '../utils/arcState';
 import { Arc } from './Arc';
@@ -42,20 +44,69 @@ interface AskPanelProps {
 
 const ChatRowsTable: React.FC<{
   rows: ChatRow[];
+  rowsTotals?: ChatRowsTotals | null;
   onSelectDocId: (docId: string) => void;
-}> = ({ rows, onSelectDocId }) => {
+}> = ({ rows, rowsTotals, onSelectDocId }) => {
   const [showAll, setShowAll] = useState(false);
-  const { visibleRows, totalCount, hasMore } = getVisibleChatRows(rows, showAll);
+  const [sortKey, setSortKey] = useState<ChatTableSortKey | null>(null);
+  const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');
+
+  const sortedRows = useMemo(
+    () => sortChatRows(rows, sortKey, sortOrder),
+    [rows, sortKey, sortOrder]
+  );
+  const { visibleRows, totalCount, hasMore } = getVisibleChatRows(sortedRows, showAll);
+
+  const hasTaxCols = rows.some(
+    (r) => r.subtotal !== undefined || r.tax_total !== undefined || r.cgst !== undefined
+  );
+
+  const toggleSort = (key: ChatTableSortKey) => {
+    if (sortKey === key) {
+      setSortOrder((prev) => (prev === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setSortKey(key);
+      setSortOrder(key === 'vendor' || key === 'document_id' || key === 'invoice_number' ? 'asc' : 'desc');
+    }
+  };
+
+  const renderSortHeader = (label: string, key: ChatTableSortKey, isNum = false, extraClass = '') => {
+    const active = sortKey === key;
+    const ariaSort = active ? (sortOrder === 'asc' ? 'ascending' : 'descending') : 'none';
+    return (
+      <th
+        className={`${isNum ? 'num' : ''}${extraClass ? ` ${extraClass}` : ''}`}
+        aria-sort={ariaSort}
+      >
+        <button
+          type="button"
+          className="chat-sort-btn"
+          onClick={() => toggleSort(key)}
+        >
+          <span>{label}</span>
+          {active && <span aria-hidden="true">{sortOrder === 'asc' ? ' ↑' : ' ↓'}</span>}
+        </button>
+      </th>
+    );
+  };
+
+  const totCurr = rowsTotals?.currency && rowsTotals.currency !== 'MIXED' ? rowsTotals.currency : (rows[0]?.currency || 'INR');
 
   return (
     <div className="chat-table-wrap">
       <table className="chat-table">
         <thead>
           <tr>
-            <th>Doc ID</th>
-            <th>Vendor</th>
-            <th className="chat-table-date-col">Date</th>
-            <th className="num">Total</th>
+            {renderSortHeader('Doc ID', 'document_id')}
+            {hasTaxCols && renderSortHeader('Invoice #', 'invoice_number')}
+            {renderSortHeader('Vendor', 'vendor')}
+            {renderSortHeader('Date', 'date', false, 'chat-table-date-col')}
+            {hasTaxCols && renderSortHeader('Subtotal', 'subtotal', true)}
+            {hasTaxCols && renderSortHeader('CGST', 'cgst', true)}
+            {hasTaxCols && renderSortHeader('SGST', 'sgst', true)}
+            {hasTaxCols && renderSortHeader('IGST', 'igst', true)}
+            {hasTaxCols && renderSortHeader('Tax', 'tax_total', true)}
+            {renderSortHeader('Total', 'total', true)}
           </tr>
         </thead>
         <tbody>
@@ -71,14 +122,36 @@ const ChatRowsTable: React.FC<{
                   {r.document_id}
                 </button>
               </td>
+              {hasTaxCols && <td className="chat-table-inv">{r.invoice_number || '—'}</td>}
               <td className="chat-table-vendor" title={r.vendor}>
                 {r.vendor}
               </td>
               <td className="chat-table-date">{formatDisplayDate(r.date)}</td>
+              {hasTaxCols && <td className="num">{formatMoney(r.subtotal ?? 0, r.currency)}</td>}
+              {hasTaxCols && <td className="num">{formatMoney(r.cgst ?? 0, r.currency)}</td>}
+              {hasTaxCols && <td className="num">{formatMoney(r.sgst ?? 0, r.currency)}</td>}
+              {hasTaxCols && <td className="num">{formatMoney(r.igst ?? 0, r.currency)}</td>}
+              {hasTaxCols && <td className="num">{formatMoney(r.tax_total ?? 0, r.currency)}</td>}
               <td className="num">{formatMoney(r.total, r.currency)}</td>
             </tr>
           ))}
         </tbody>
+        {rowsTotals && rowsTotals.currency !== 'MIXED' && (
+          <tfoot>
+            <tr>
+              <td>Total ({rowsTotals.count})</td>
+              {hasTaxCols && <td />}
+              <td />
+              <td className="chat-table-date-col" />
+              {hasTaxCols && <td className="num">{formatMoney(rowsTotals.subtotal, totCurr)}</td>}
+              {hasTaxCols && <td className="num">{formatMoney(rowsTotals.cgst, totCurr)}</td>}
+              {hasTaxCols && <td className="num">{formatMoney(rowsTotals.sgst, totCurr)}</td>}
+              {hasTaxCols && <td className="num">{formatMoney(rowsTotals.igst, totCurr)}</td>}
+              {hasTaxCols && <td className="num">{formatMoney(rowsTotals.tax_total, totCurr)}</td>}
+              <td className="num">{formatMoney(rowsTotals.total, totCurr)}</td>
+            </tr>
+          </tfoot>
+        )}
       </table>
       {hasMore && (
         <button
@@ -480,7 +553,11 @@ export const AskPanel: React.FC<AskPanelProps> = ({
                 )}
 
                 {msg.role === 'assistant' && shouldShowTrailingTable(msg) && (
-                  <ChatRowsTable rows={msg.rows!} onSelectDocId={onSelectDocId} />
+                  <ChatRowsTable
+                    rows={msg.rows!}
+                    rowsTotals={msg.rowsTotals}
+                    onSelectDocId={onSelectDocId}
+                  />
                 )}
 
                 {msg.role === 'assistant' && shouldShowSourcesRow(msg) && (

@@ -84,9 +84,16 @@ class TestAnalyticsAndRag(unittest.TestCase):
             )
         self.assertEqual(rows, [{
             "document_id": "DOC-0001",
+            "doc_id": "DOC-0001",
             "invoice_id": "12",
+            "invoice_number": "INV-1",
             "vendor": "Real Vendor",
             "date": "2026-10-01",
+            "subtotal": 0.0,
+            "cgst": 0.0,
+            "sgst": 0.0,
+            "igst": 0.0,
+            "tax_total": 0.0,
             "total": 949.0,
             "currency": "INR",
         }])
@@ -497,7 +504,8 @@ class TestAnalyticsAndRag(unittest.TestCase):
         ):
             audit = analytics.run_ap_audit()
 
-        self.assertIn("DOC-0006", audit["scope"]["missing_doc_ids"])
+        self.assertNotIn("missing_doc_ids", audit["scope"])
+        self.assertNotIn("doc_id_range", audit["scope"])
         self.assertEqual(len(audit["gst"]["totals_by_effective_rate"]), 1)
         self.assertEqual(audit["gst"]["totals_by_effective_rate"][0]["count"], 2)
 
@@ -510,6 +518,90 @@ class TestAnalyticsAndRag(unittest.TestCase):
             line_items=[LineItem(description="Jacket", quantity=1.0, unit_price=1237.14, total=1260.03)],
         )
         self.assertEqual(check_line_arithmetic(inv_disc), [])
+
+    def test_find_invoices_sorting_tie_break_limit_totals_and_duplicate_prose_guard(self):
+        import chat
+        from datetime import date
+
+        # 1. Real 11 sample invoices descending and ascending by total
+        desc = analytics.find_invoices(sort_by="total", order="desc")
+        self.assertEqual(
+            [r["total"] for r in desc["invoices"]],
+            [3598.0, 1893.0, 1260.03, 949.0, 939.0, 868.0, 759.0, 446.5, 399.0, 231.21, 195.02],
+        )
+        asc = analytics.find_invoices(sort_by="total", order="asc")
+        self.assertEqual(
+            [r["total"] for r in asc["invoices"]],
+            [195.02, 231.21, 399.0, 446.5, 759.0, 868.0, 939.0, 949.0, 1260.03, 1893.0, 3598.0],
+        )
+        self.assertEqual(desc["totals"]["count"], 11)
+        self.assertEqual(desc["totals"]["total"], 11537.76)
+
+        # 2. Tie-breaking by doc_id ascending + limit + _build_structured_rows order preservation
+        r_a = ExtractionResult(document_id="DOC-0002", invoice=Invoice(vendor_name="V", invoice_date=date(2026, 1, 1), subtotal=100.0, tax=18.0, total=118.0))
+        r_b = ExtractionResult(document_id="DOC-0001", invoice=Invoice(vendor_name="V", invoice_date=date(2026, 1, 2), subtotal=100.0, tax=18.0, total=118.0))
+        r_c = ExtractionResult(document_id="DOC-0003", invoice=Invoice(vendor_name="V", invoice_date=date(2026, 1, 3), subtotal=200.0, tax=36.0, total=236.0))
+        fake = [(None, Path("2.json"), r_a), (None, Path("1.json"), r_b), (None, Path("3.json"), r_c)]
+
+        with patch("analytics.load_results", return_value=fake), patch("chat.load_results", return_value=fake):
+            top = analytics.find_invoices(sort_by="total", order="desc", limit=3)
+            self.assertEqual([r["doc_id"] for r in top["invoices"]], ["DOC-0003", "DOC-0001", "DOC-0002"])
+
+            top2 = analytics.find_invoices(sort_by="total", order="desc", limit=2)
+            self.assertEqual([r["doc_id"] for r in top2["invoices"]], ["DOC-0003", "DOC-0001"])
+
+            rows = chat._build_structured_rows([{"name": "find_invoices", "args": {"sort_by": "total"}}], [top])
+            self.assertEqual([r["document_id"] for r in rows], ["DOC-0003", "DOC-0001", "DOC-0002"])
+            totals = chat._build_rows_totals(rows)
+            self.assertEqual(totals["subtotal"], 400.0)
+            self.assertEqual(totals["tax_total"], 72.0)
+            self.assertEqual(totals["total"], 472.0)
+
+            # Duplicate prose guard replaces prose repeating 3+ row Doc IDs
+            guarded = chat._guard_duplicate_prose(
+                "Here they are: DOC-0003, DOC-0001, DOC-0002.",
+                rows,
+                totals,
+                [{"name": "find_invoices", "args": {"sort_by": "total", "order": "desc"}}],
+            )
+            self.assertNotIn("DOC-0003", guarded)
+            self.assertIn("Listed 3 documents", guarded)
+
+    def test_doc_id_never_reused_after_delete(self):
+        import tempfile
+        import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            out_dir = tmp_root / "output"
+            samp_dir = tmp_root / "samples"
+            out_dir.mkdir()
+            samp_dir.mkdir()
+
+            orig_out, orig_samp = server.OUTPUT_DIR, server.SAMPLES_DIR
+            try:
+                server.OUTPUT_DIR = out_dir
+                server.SAMPLES_DIR = samp_dir
+                server._reserved_doc_nums.clear()
+                server._reserved_stems.clear()
+
+                _, p1, did1, num1 = server._reserve_upload_slot("a", ".pdf")
+                (out_dir / "a.json").write_text('{"document_id": "' + did1 + '"}', encoding="utf-8")
+                server._release_upload_slot("a", num1)
+                self.assertEqual(did1, "DOC-0001")
+
+                # Simulate deleting DOC-0001 from disk
+                (out_dir / "a.json").unlink()
+
+                # Next upload must NOT reuse DOC-0001; must allocate DOC-0002
+                _, _, did2, num2 = server._reserve_upload_slot("b", ".pdf")
+                server._release_upload_slot("b", num2)
+                self.assertEqual(did2, "DOC-0002")
+            finally:
+                server.OUTPUT_DIR = orig_out
+                server.SAMPLES_DIR = orig_samp
+                server._reserved_doc_nums.clear()
+                server._reserved_stems.clear()
 
 
 if __name__ == "__main__":

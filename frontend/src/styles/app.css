@@ -382,6 +382,36 @@ kbd {
 .chat-table tbody tr:last-child td {
   border-bottom: 0;
 }
+.chat-table-inv {
+  white-space: nowrap;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.chat-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+}
+.chat-sort-btn:hover {
+  color: var(--text);
+}
+.chat-table tfoot td {
+  padding: 6px 8px;
+  border-top: 1px solid var(--border);
+  border-bottom: 0;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--subtle);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
 .chat-table-vendor {
   max-width: 140px;
   white-space: nowrap;

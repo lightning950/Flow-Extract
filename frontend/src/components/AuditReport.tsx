@@ -37,7 +37,7 @@ export function buildAuditCsv(report: Record<string, any>): string {
     '',
     `${scope.included_count ?? 0}/${scope.total_count ?? 0}`,
     scope.total_spend ?? '',
-    `Excluded: ${scope.excluded_count ?? 0}; Missing IDs: ${(scope.missing_doc_ids || []).join('; ') || 'none'}`,
+    `Excluded (rejected/duplicate): ${scope.excluded_count ?? 0}`,
   ]);
 
   for (const v of report.vendors || []) {
@@ -141,8 +141,8 @@ export const AuditReport: React.FC<AuditReportProps> = ({ report, onSelectDocId 
     <div className="audit-report">
       <div className="audit-report-head">
         <span className="audit-report-meta">
-          {scope.included_count ?? 0} of {scope.total_count ?? 0} invoices · {formatMoney(scope.total_spend ?? 0, 'INR')}
-          {scope.missing_doc_ids?.length > 0 ? ` · Gap: ${scope.missing_doc_ids.join(', ')}` : ''}
+          {scope.included_count ?? 0} of {scope.total_count ?? 0} documents · {formatMoney(scope.total_spend ?? 0, 'INR')}
+          {scope.excluded_count ? ` · ${scope.excluded_count} excluded` : ''}
         </span>
         <button type="button" className="btn btn-secondary btn-sm" onClick={handleExportAudit}>
           Export audit
@@ -158,12 +158,6 @@ export const AuditReport: React.FC<AuditReportProps> = ({ report, onSelectDocId 
           </span>
         </summary>
         <div className="audit-section-body">
-          {scope.missing_doc_ids?.length > 0 && (
-            <p className="audit-gap-note">
-              Missing in {scope.doc_id_range || 'sequence'}: {scope.missing_doc_ids.join(', ')}
-              {scope.excluded_count ? ` (${scope.excluded_count} excluded)` : ''}
-            </p>
-          )}
           {flaggedRows.length === 0 ? (
             <p className="audit-empty-note">All {anomalies.length} anomaly rules cleared with zero findings.</p>
           ) : (
