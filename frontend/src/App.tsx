@@ -85,14 +85,21 @@ export function App() {
     }, 2800);
   };
 
+  const prevDoneJobIdsRef = useRef<Set<string>>(new Set());
+
   const loadData = useCallback(async () => {
     try {
-      const [metricsData, invoicesData] = await Promise.all([
+      const [metricsData, invoicesData, jobsData] = await Promise.all([
         fetchMetrics(),
         fetchInvoices(),
+        fetchJobs().catch(() => []),
       ]);
       setKpis(metricsData);
       setInvoices(invoicesData);
+      setJobs(jobsData);
+      prevDoneJobIdsRef.current = new Set(
+        jobsData.filter((j) => j.status === 'done').map((j) => j.id)
+      );
 
       if (invoicesData.length > 0 && !selectedId) {
         const priorityDoc =
@@ -117,7 +124,10 @@ export function App() {
         const list = await fetchJobs();
         if (!active) return;
         setJobs(list);
-        if (list.some((j) => j.status === 'done')) {
+        const newlyDone = list.some(
+          (j) => j.status === 'done' && !prevDoneJobIdsRef.current.has(j.id)
+        );
+        if (newlyDone) {
           void loadData();
         }
       } catch {
@@ -126,7 +136,7 @@ export function App() {
     };
     const hasPending = jobs.some((j) => j.status === 'queued' || j.status === 'running');
     if (!hasPending) return;
-    const t = setInterval(poll, 2000);
+    const t = setInterval(poll, 1500);
     return () => {
       active = false;
       clearInterval(t);

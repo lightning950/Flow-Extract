@@ -11,6 +11,7 @@ Exposes REST APIs for:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import io
 import json
 import os
@@ -593,8 +594,8 @@ def get_invoice_detail(invoice_id: str, workspace_id: str = Depends(get_workspac
     res, raw_text, current_mtime, json_path, src_path = _load_one_ws(workspace_id, invoice_id)
     inv = res.invoice
 
-    # Dynamic re-validation if not human-reviewed and not rejected
-    if not res.human_reviewed and not getattr(res, "rejected", False):
+    # Dynamic re-validation if not human-reviewed and not rejected (files mode; Postgres writes already validate)
+    if not is_postgres_backend() and not res.human_reviewed and not getattr(res, "rejected", False):
         existing_index = _get_existing_invoices_index(exclude_id=invoice_id, workspace_id=workspace_id)
         fresh_issues = validate_invoice(
             inv,
@@ -980,6 +981,7 @@ def delete_invoice(invoice_id: str, workspace_id: str = Depends(get_workspace)):
         deleted = repos.invoices.delete(workspace_id, invoice_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Invoice record not found")
+        _evict_preview_cache(workspace_id, invoice_id)
         _revalidate_remaining_ws(workspace_id, exclude_id=invoice_id, only_if_has_dup=True)
         return {"status": "deleted", "id": invoice_id}
 
@@ -1324,6 +1326,17 @@ def add_invoice_note(
     return event
 
 
+_PREVIEW_CACHE_LOCK = threading.Lock()
+_PREVIEW_CACHE: OrderedDict[tuple[str, str, int], tuple[bytes, str]] = OrderedDict()
+_PREVIEW_CACHE_MAX = 16
+
+
+def _evict_preview_cache(workspace_id: str, invoice_id: str) -> None:
+    with _PREVIEW_CACHE_LOCK:
+        for k in [k for k in _PREVIEW_CACHE if k[0] == workspace_id and k[1] == invoice_id]:
+            _PREVIEW_CACHE.pop(k, None)
+
+
 @app.get("/api/invoices/{invoice_id}/preview")
 def get_invoice_preview(
     invoice_id: str,
@@ -1333,7 +1346,16 @@ def get_invoice_preview(
     """
     Renders high-res PDF pages on-the-fly or streams raw image files.
     """
+    cache_headers = {"Cache-Control": "private, max-age=3600"}
+
     if is_postgres_backend():
+        cache_key = (workspace_id, invoice_id, page)
+        with _PREVIEW_CACHE_LOCK:
+            cached = _PREVIEW_CACHE.get(cache_key)
+            if cached is not None:
+                _PREVIEW_CACHE.move_to_end(cache_key)
+                return Response(content=cached[0], media_type=cached[1], headers=cache_headers)
+
         repos = get_repos()
         rec = repos.invoices.get(workspace_id, invoice_id)
         blob = repos.blobs.get(workspace_id, invoice_id)
@@ -1347,17 +1369,25 @@ def get_invoice_preview(
                     doc.close()
                     raise HTTPException(status_code=400, detail="Page index out of bounds")
                 pdf_page = doc[page]
-                pix = pdf_page.get_pixmap(matrix=fitz.Matrix(200 / 72, 200 / 72))
+                pix = pdf_page.get_pixmap(matrix=fitz.Matrix(150 / 72, 150 / 72))
                 png_bytes = pix.tobytes("png")
                 doc.close()
-                return Response(content=png_bytes, media_type="image/png")
+                with _PREVIEW_CACHE_LOCK:
+                    _PREVIEW_CACHE[cache_key] = (png_bytes, "image/png")
+                    if len(_PREVIEW_CACHE) > _PREVIEW_CACHE_MAX:
+                        _PREVIEW_CACHE.popitem(last=False)
+                return Response(content=png_bytes, media_type="image/png", headers=cache_headers)
             except HTTPException:
                 raise
             except Exception as e:
                 raise HTTPException(status_code=500, detail=f"Failed to render PDF page: {e}")
         elif ext in {".png", ".jpg", ".jpeg", ".webp"}:
             media_type = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
-            return Response(content=blob, media_type=media_type)
+            with _PREVIEW_CACHE_LOCK:
+                _PREVIEW_CACHE[cache_key] = (blob, media_type)
+                if len(_PREVIEW_CACHE) > _PREVIEW_CACHE_MAX:
+                    _PREVIEW_CACHE.popitem(last=False)
+            return Response(content=blob, media_type=media_type, headers=cache_headers)
         else:
             raise HTTPException(status_code=400, detail="Preview not available as image for this document type")
 
