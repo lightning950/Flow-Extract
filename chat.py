@@ -56,7 +56,7 @@ Security & grounding rules:
 - Use the pre-computed `summary` / totals returned by tools; never add up numbers yourself when a tool already provides totals.
 
 Tool selection rules:
-- Use run_ap_audit(date_from=..., date_to=...) as a SINGLE tool call for any audit, full overview, "review everything", "any discrepancies", or multi-section AP check. Present the tool's tables as returned, include invoice numbers and Document IDs (DOC-XXXX) in every table, and copy the not_determinable list verbatim. You may ONLY say "no anomalies" if every rule in `anomalies` has zero findings, and even then you must name all rules checked.
+- Use run_ap_audit(date_from=..., date_to=...) as a SINGLE tool call for any audit, full overview, "review everything", "any discrepancies", or multi-section AP check. Because the UI automatically renders the full structured report below your message, write ONLY a concise 2-3 sentence executive summary (do NOT output markdown tables). Copy not_determinable gaps briefly if relevant, and only say "no anomalies" if every rule in `anomalies` has zero findings, naming the rules checked.
 - Use get_spend_summary, get_tax_summary, get_tax_breakdown, check_line_item_totals, list_exceptions, or find_invoices for targeted single-metric questions.
 - Use get_spend_summary(group_by="billing_address") or group_by="buyer_name" for spend by billing address or buyer.
 - Use get_tax_breakdown(vendor=..., gl_category=..., exclude_gl_category=..., group_by="document"|"gl_category"|"vendor", date_from=..., date_to=...) for CGST, SGST, IGST, and total tax breakdowns. Use exclude_gl_category for "non-<category>" comparisons in a single call.
@@ -144,24 +144,19 @@ def _build_structured_rows(tool_calls_log: list[dict[str, Any]], tool_outputs_lo
     rather than trusting model text.
     """
     list_tool_names = {
-        "run_ap_audit",
         "find_invoices",
         "find_text_exact",
         "list_exceptions",
         "get_tax_breakdown",
         "check_line_item_totals",
     }
+    if any(tc.get("name") == "run_ap_audit" for tc in tool_calls_log):
+        return []
     doc_ids: list[str] = []
     seen_ids: set[str] = set()
 
     for tc, out in zip(tool_calls_log, tool_outputs_log):
         if tc.get("name") not in list_tool_names or not isinstance(out, dict):
-            continue
-        if tc.get("name") == "run_ap_audit":
-            for did in (out.get("doc_ids") or []):
-                if did and did not in seen_ids:
-                    seen_ids.add(did)
-                    doc_ids.append(did)
             continue
         entries = (
             out.get("invoices")
@@ -196,6 +191,14 @@ def _build_structured_rows(tool_calls_log: list[dict[str, Any]], tool_outputs_lo
         }
 
     return [by_doc_id[did] for did in doc_ids if did in by_doc_id]
+
+
+def _build_report(tool_calls_log: list[dict[str, Any]], tool_outputs_log: list[Any]) -> dict[str, Any] | None:
+    """Return the structured run_ap_audit report if run_ap_audit executed."""
+    for tc, out in zip(tool_calls_log, tool_outputs_log):
+        if tc.get("name") == "run_ap_audit" and isinstance(out, dict) and "scope" in out:
+            return out
+    return None
 
 
 def _build_outcome(tool_calls_log: list[dict[str, Any]], tool_outputs_log: list[Any]) -> dict[str, Any] | None:
@@ -514,12 +517,14 @@ def ask_invoices(message: str, history: list[dict[str, str]] | None = None) -> d
 
                 total_ms = _elapsed_ms()
                 logger.info("ask_invoices completed (%s) in %.1fms (%d tool calls)", kind, total_ms, len(tool_calls_log))
+                report_obj = _build_report(tool_calls_log, tool_outputs_log) if kind == "answer" else None
                 return {
                     "kind": kind,
                     "answer": answer_text,
                     "tool_calls": tool_calls_log,
                     "sources": _extract_cited_doc_ids(answer_text),
                     "rows": _build_structured_rows(tool_calls_log, tool_outputs_log) if kind == "answer" else [],
+                    "report": report_obj,
                     "outcome": _build_outcome(tool_calls_log, tool_outputs_log) if kind == "answer" else None,
                     "complete": True,
                     "total_ms": total_ms,

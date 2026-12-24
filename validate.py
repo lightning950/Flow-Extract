@@ -342,6 +342,20 @@ def check_line_arithmetic(invoice: Invoice) -> list[ValidationIssue]:
     - Promotional discounts: line total < qty * rate (menu/list price vs offer price)
     """
     COMMON_TAX_RATES = [0.05, 0.12, 0.18, 0.28, 0.06]
+    inv_tax_rate = (
+        (invoice.tax / invoice.subtotal)
+        if (invoice.tax is not None and invoice.subtotal is not None and invoice.subtotal > 0)
+        else None
+    )
+    list_subtotal = sum(
+        (li.quantity * li.unit_price)
+        for li in invoice.line_items
+        if li.quantity is not None and li.unit_price is not None
+    )
+    has_header_discount = (
+        invoice.subtotal is not None and list_subtotal > invoice.subtotal + ABS_TOL
+    )
+
     issues = []
     for i, item in enumerate(invoice.line_items, start=1):
         if item.quantity is None or item.unit_price is None or item.total is None:
@@ -355,10 +369,18 @@ def check_line_arithmetic(invoice: Invoice) -> list[ValidationIssue]:
         # 2. Tax-inclusive line total check (unit price is pre-tax, total is post-tax)
         if any(_close(expected * (1.0 + r), item.total) for r in COMMON_TAX_RATES):
             continue
+        if inv_tax_rate is not None and _close(expected * (1.0 + inv_tax_rate), item.total):
+            continue
 
-        # 3. Item-level discount (line total is lower than list price * qty)
+        # 3. Item-level discount (line total is lower than list price * qty, or discounted tax-inclusive)
         if item.total < expected - ABS_TOL:
             continue  # Legitimate promotional or negotiated discount
+        if (
+            inv_tax_rate is not None
+            and has_header_discount
+            and expected < item.total <= expected * (1.0 + inv_tax_rate) + ABS_TOL
+        ):
+            continue
 
         # Flag unexplained arithmetic markup
         issues.append(ValidationIssue(

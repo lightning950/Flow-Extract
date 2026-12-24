@@ -53,6 +53,9 @@ interface AuditDrawerProps {
   askWorkspaceMeta?: AskWorkspaceMeta;
   onRequestImport?: () => void;
   onShowQueueTab?: (tab: 'REJECTED' | 'NEEDS_REVIEW') => void;
+  isCollapsed?: boolean;
+  onToggleCollapse?: () => void;
+  onAnswerArrived?: () => void;
 }
 
 export const AuditDrawer: React.FC<AuditDrawerProps> = ({
@@ -66,6 +69,9 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
   askWorkspaceMeta,
   onRequestImport,
   onShowQueueTab,
+  isCollapsed = false,
+  onToggleCollapse,
+  onAnswerArrived,
 }) => {
   const [formData, setFormData] = useState<Partial<InvoiceData>>({});
   const [initialData, setInitialData] = useState<Partial<InvoiceData>>({});
@@ -434,7 +440,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
   const discrepancy = Math.round((printedTotal - calcTotal) * 100) / 100;
 
   return (
-    <aside className="panel" aria-label="Extracted data">
+    <aside id="right-audit-panel" className="panel" aria-label="Extracted data">
       {/* Panel Tabs */}
       <div className="panel-tabs" role="tablist" aria-label="Panel">
         <button
@@ -458,6 +464,21 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
         >
           Ask
         </button>
+        {onToggleCollapse && (
+          <button
+            type="button"
+            className="icon-btn panel-collapse-btn right-panel-collapse-btn"
+            onClick={onToggleCollapse}
+            aria-expanded={!isCollapsed}
+            aria-controls="right-audit-panel"
+            aria-label="Collapse right panel"
+            title="Collapse panel (Ctrl/Cmd+Alt+B)"
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M6 3.5L10.5 8 6 12.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </button>
+        )}
       </div>
 
       {/* Ask tab stays mounted across tab switches and invoice changes so conversation & scroll persist */}
@@ -467,6 +488,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
         workspaceMeta={askWorkspaceMeta}
         onRequestImport={onRequestImport}
         onShowQueueTab={onShowQueueTab}
+        onAnswerArrived={onAnswerArrived}
       />
 
       <div className="panel-scroll" id="panel" hidden={tab === 'ask'}>

@@ -205,6 +205,7 @@ export interface ChatResponse {
   tool_calls: ChatToolCall[];
   sources: string[];
   rows?: ChatRow[];
+  report?: Record<string, any> | null;
   outcome?: ChatOutcome | null;
   complete?: boolean;
   total_ms?: number;
@@ -222,6 +223,7 @@ export interface ChatMessage {
   toolCalls?: ChatToolCall[];
   sources?: string[];
   rows?: ChatRow[];
+  report?: Record<string, any> | null;
   error?: boolean;
   complete?: boolean;
   totalMs?: number;

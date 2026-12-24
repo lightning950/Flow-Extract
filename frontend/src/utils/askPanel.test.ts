@@ -12,8 +12,11 @@ import {
   getVisibleChatRows,
   resolvePendingChatMessage,
   shouldShowSourcesRow,
+  shouldShowTrailingTable,
   toggleAskTab,
 } from './askPanel.ts';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { ChatMessage, ChatRow } from '../types/index.ts';
 
 function makeRows(count: number): ChatRow[] {
@@ -140,5 +143,33 @@ describe('askPanel helpers', () => {
     assert.equal(errMsgs[1].kind, 'error');
     assert.equal(errMsgs[1].error, true);
     assert.equal(errMsgs[1].questionText, 'Total spend?');
+  });
+
+  it('suppresses trailing table and sources when structured report is present, and verifies AuditReport collapse defaults', () => {
+    const fakeReport = { scope: { included_count: 11, total_count: 11 } };
+    assert.equal(
+      shouldShowTrailingTable({ complete: true, error: false, rows: makeRows(3), report: fakeReport }),
+      false
+    );
+    assert.equal(
+      shouldShowSourcesRow({ sources: ['DOC-0001'], rows: [], report: fakeReport }),
+      false
+    );
+    assert.equal(
+      shouldShowTrailingTable({ complete: true, error: false, rows: makeRows(3), report: null }),
+      true
+    );
+
+    const reportSrc = fs.readFileSync(
+      path.resolve(import.meta.dirname, '..', 'components', 'AuditReport.tsx'),
+      'utf-8'
+    );
+    assert.ok(reportSrc.includes('findings: true'));
+    assert.ok(reportSrc.includes('vendors: false'));
+    assert.ok(reportSrc.includes('monthly: false'));
+    assert.ok(reportSrc.includes('gst: false'));
+    assert.ok(reportSrc.includes('fees: false'));
+    assert.ok(reportSrc.includes('anomalies: false'));
+    assert.ok(reportSrc.includes('notDeterminable: false'));
   });
 });

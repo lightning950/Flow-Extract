@@ -16,6 +16,20 @@ import { Viewer } from './components/Viewer';
 import { AuditDrawer } from './components/AuditDrawer';
 import { getInitials, getHue, formatDisplayDate } from './utils/format';
 import { toggleAskTab, type RightPanelTab } from './utils/askPanel';
+import {
+  LEFT_DEFAULT_PX,
+  LEFT_MAX_PX,
+  LEFT_MIN_PX,
+  RAIL_WIDTH_PX,
+  RIGHT_DEFAULT_PX,
+  RIGHT_MAX_PX,
+  RIGHT_MIN_PX,
+  clampPanelWidth,
+  computeKeyboardResizeWidth,
+  loadSavedPanelLayout,
+  savePanelPreference,
+  type PanelLayoutState,
+} from './utils/panelLayout';
 
 export function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>('dark');
@@ -40,6 +54,15 @@ export function App() {
   const [filteredIds, setFilteredIds] = useState<Set<string> | null>(null);
   const [visibleIds, setVisibleIds] = useState<string[] | null>(null);
   const [targetDocToShow, setTargetDocToShow] = useState<InvoiceDetailResponse | null>(null);
+  const [panelLayout, setPanelLayout] = useState<PanelLayoutState>(() =>
+    loadSavedPanelLayout(typeof window !== 'undefined' ? window.innerWidth : 1440)
+  );
+  const [draggingSide, setDraggingSide] = useState<'left' | 'right' | null>(null);
+  const [askUnread, setAskUnread] = useState(false);
+  const appMainRef = useRef<HTMLDivElement>(null);
+  const detailBodyRef = useRef<HTMLDivElement>(null);
+  const dragRafRef = useRef<number | null>(null);
+  const pendingDragWidthRef = useRef<number | null>(null);
 
   // Sync theme with data-theme attribute on root
   useEffect(() => {
@@ -240,9 +263,29 @@ export function App() {
         return;
       }
 
-      // Don't capture when typing in inputs/textareas
+      // Don't capture when typing in inputs/textareas/selects
       const tag = (e.target as HTMLElement)?.tagName?.toLowerCase();
-      if (tag === 'input' || tag === 'textarea') return;
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        setPanelLayout((prev) => {
+          const next = !prev.leftCollapsed;
+          savePanelPreference('leftCollapsed', next);
+          return { ...prev, leftCollapsed: next };
+        });
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.altKey && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        setPanelLayout((prev) => {
+          const next = !prev.rightCollapsed;
+          savePanelPreference('rightCollapsed', next);
+          return { ...prev, rightCollapsed: next };
+        });
+        return;
+      }
 
       if (e.key === 'j' || e.key === 'J') {
         e.preventDefault();
@@ -264,6 +307,155 @@ export function App() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [handleNextDoc, handlePrevDoc, currentInvoice]);
+
+  useEffect(() => {
+    const onResize = () => {
+      const vw = window.innerWidth;
+      setPanelLayout((prev) => {
+        const rightEff = prev.rightCollapsed ? RAIL_WIDTH_PX : prev.rightWidth;
+        const leftWidth = clampPanelWidth('left', prev.leftWidth, rightEff, vw);
+        const leftEff = prev.leftCollapsed ? RAIL_WIDTH_PX : leftWidth;
+        const rightWidth = clampPanelWidth('right', prev.rightWidth, leftEff, vw);
+        if (leftWidth === prev.leftWidth && rightWidth === prev.rightWidth) return prev;
+        return { ...prev, leftWidth, rightWidth };
+      });
+    };
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      if (dragRafRef.current !== null) cancelAnimationFrame(dragRafRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!panelLayout.rightCollapsed && rightTab === 'ask' && askUnread) {
+      setAskUnread(false);
+    }
+  }, [panelLayout.rightCollapsed, rightTab, askUnread]);
+
+  const toggleLeftCollapsed = useCallback(() => {
+    setPanelLayout((prev) => {
+      const next = !prev.leftCollapsed;
+      savePanelPreference('leftCollapsed', next);
+      return { ...prev, leftCollapsed: next };
+    });
+  }, []);
+
+  const toggleRightCollapsed = useCallback(() => {
+    setPanelLayout((prev) => {
+      const next = !prev.rightCollapsed;
+      savePanelPreference('rightCollapsed', next);
+      return { ...prev, rightCollapsed: next };
+    });
+  }, []);
+
+  const expandRightToTab = useCallback((targetTab: RightPanelTab) => {
+    setRightTab(targetTab);
+    if (targetTab === 'ask') setAskUnread(false);
+    setPanelLayout((prev) => {
+      if (prev.rightCollapsed) {
+        savePanelPreference('rightCollapsed', false);
+        return { ...prev, rightCollapsed: false };
+      }
+      return prev;
+    });
+  }, []);
+
+  const startPanelDrag = (side: 'left' | 'right', e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDraggingSide(side);
+  };
+
+  const movePanelDrag = (side: 'left' | 'right', e: React.PointerEvent<HTMLDivElement>) => {
+    if (draggingSide !== side) return;
+    const vw = window.innerWidth;
+    const otherEff =
+      side === 'left'
+        ? panelLayout.rightCollapsed
+          ? RAIL_WIDTH_PX
+          : panelLayout.rightWidth
+        : panelLayout.leftCollapsed
+        ? RAIL_WIDTH_PX
+        : panelLayout.leftWidth;
+    const raw = side === 'left' ? e.clientX : vw - e.clientX;
+    const clamped = clampPanelWidth(side, raw, otherEff, vw);
+    pendingDragWidthRef.current = clamped;
+
+    if (dragRafRef.current === null) {
+      dragRafRef.current = requestAnimationFrame(() => {
+        dragRafRef.current = null;
+        const w = pendingDragWidthRef.current;
+        if (w === null) return;
+        if (side === 'left' && appMainRef.current) {
+          appMainRef.current.style.setProperty('--left-panel-w', `${w}px`);
+        } else if (side === 'right' && detailBodyRef.current) {
+          detailBodyRef.current.style.setProperty('--right-panel-w', `${w}px`);
+        }
+      });
+    }
+  };
+
+  const endPanelDrag = (side: 'left' | 'right', e: React.PointerEvent<HTMLDivElement>) => {
+    if (draggingSide !== side) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    setDraggingSide(null);
+    const finalW = pendingDragWidthRef.current;
+    pendingDragWidthRef.current = null;
+    if (finalW !== null) {
+      setPanelLayout((prev) => {
+        if (side === 'left') {
+          savePanelPreference('leftWidth', finalW);
+          return { ...prev, leftWidth: finalW };
+        }
+        savePanelPreference('rightWidth', finalW);
+        return { ...prev, rightWidth: finalW };
+      });
+    }
+  };
+
+  const resetPanelWidth = (side: 'left' | 'right') => {
+    const vw = window.innerWidth;
+    setPanelLayout((prev) => {
+      if (side === 'left') {
+        const rightEff = prev.rightCollapsed ? RAIL_WIDTH_PX : prev.rightWidth;
+        const w = clampPanelWidth('left', LEFT_DEFAULT_PX, rightEff, vw);
+        savePanelPreference('leftWidth', w);
+        return { ...prev, leftWidth: w };
+      }
+      const leftEff = prev.leftCollapsed ? RAIL_WIDTH_PX : prev.leftWidth;
+      const w = clampPanelWidth('right', RIGHT_DEFAULT_PX, leftEff, vw);
+      savePanelPreference('rightWidth', w);
+      return { ...prev, rightWidth: w };
+    });
+  };
+
+  const handleSeparatorKeyDown = (side: 'left' | 'right', e: React.KeyboardEvent<HTMLDivElement>) => {
+    const vw = window.innerWidth;
+    const otherEff =
+      side === 'left'
+        ? panelLayout.rightCollapsed
+          ? RAIL_WIDTH_PX
+          : panelLayout.rightWidth
+        : panelLayout.leftCollapsed
+        ? RAIL_WIDTH_PX
+        : panelLayout.leftWidth;
+    const cur = side === 'left' ? panelLayout.leftWidth : panelLayout.rightWidth;
+    const next = computeKeyboardResizeWidth(side, e.key, e.shiftKey, cur, otherEff, vw);
+    if (next === null) return;
+    e.preventDefault();
+    setPanelLayout((prev) => {
+      if (side === 'left') {
+        savePanelPreference('leftWidth', next);
+        return { ...prev, leftWidth: next };
+      }
+      savePanelPreference('rightWidth', next);
+      return { ...prev, rightWidth: next };
+    });
+  };
 
   const handleSelectDocId = useCallback(
     (docId: string) => {
@@ -409,27 +601,81 @@ export function App() {
           void retryFailedUploads();
         }}
         onResetUpload={resetBulkUpload}
-        onOpenChat={() => setRightTab((prev) => toggleAskTab(prev))}
+        onOpenChat={() => {
+          if (panelLayout.rightCollapsed) {
+            expandRightToTab('ask');
+          } else {
+            setRightTab((prev) => toggleAskTab(prev));
+          }
+        }}
         showToast={showToast}
       />
 
       {/* Main 3-Column Workspace (Queue | Viewer | Right Panel) */}
-      <div className="app-main">
-        {/* Column 1: Document Queue */}
-        <Queue
-          invoices={invoices}
-          selectedId={selectedId}
-          onSelect={(id) => setSelectedId(id)}
-          isLoading={isLoadingQueue}
-          filter={filter}
-          onFilterChange={(f) => setFilter(f)}
-          bulkState={bulkState}
-          recentlyFinishedIds={recentlyFinishedIds}
-          onFilteredIdsChange={setFilteredIds}
-          onVisibleIdsChange={setVisibleIds}
-          targetDocToShow={targetDocToShow}
-          onTargetDocHandled={() => setTargetDocToShow(null)}
-        />
+      <div
+        ref={appMainRef}
+        className={`app-main${draggingSide ? ' is-dragging' : ''}${panelLayout.leftCollapsed ? ' left-collapsed' : ''}`}
+        style={
+          {
+            '--left-panel-w': `${panelLayout.leftCollapsed ? RAIL_WIDTH_PX : panelLayout.leftWidth}px`,
+          } as React.CSSProperties
+        }
+      >
+        {/* Column 1: Document Queue or Collapsed Left Rail */}
+        {panelLayout.leftCollapsed ? (
+          <aside className="panel-rail left-rail" aria-label="Collapsed invoice list">
+            <button
+              type="button"
+              className="rail-btn"
+              onClick={toggleLeftCollapsed}
+              aria-expanded={false}
+              aria-controls="left-queue-panel"
+              aria-label={`Expand invoice list (${invoices.length} invoices)`}
+              title={`Expand invoice list (${invoices.length} invoices) — Ctrl/Cmd+B`}
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M3 4h10M3 8h10M3 12h7" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+              </svg>
+              <span className="rail-count">{invoices.length}</span>
+            </button>
+          </aside>
+        ) : (
+          <div className="left-pane-slot">
+            <Queue
+              invoices={invoices}
+              selectedId={selectedId}
+              onSelect={(id) => setSelectedId(id)}
+              isLoading={isLoadingQueue}
+              filter={filter}
+              onFilterChange={(f) => setFilter(f)}
+              bulkState={bulkState}
+              recentlyFinishedIds={recentlyFinishedIds}
+              onFilteredIdsChange={setFilteredIds}
+              onVisibleIdsChange={setVisibleIds}
+              targetDocToShow={targetDocToShow}
+              onTargetDocHandled={() => setTargetDocToShow(null)}
+              isCollapsed={panelLayout.leftCollapsed}
+              onToggleCollapse={toggleLeftCollapsed}
+            />
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize invoice list panel"
+              aria-valuenow={panelLayout.leftWidth}
+              aria-valuemin={LEFT_MIN_PX}
+              aria-valuemax={LEFT_MAX_PX}
+              tabIndex={0}
+              className={`panel-resizer left-resizer${draggingSide === 'left' ? ' active' : ''}`}
+              onPointerDown={(e) => startPanelDrag('left', e)}
+              onPointerMove={(e) => movePanelDrag('left', e)}
+              onPointerUp={(e) => endPanelDrag('left', e)}
+              onPointerCancel={(e) => endPanelDrag('left', e)}
+              onDoubleClick={() => resetPanelWidth('left')}
+              onKeyDown={(e) => handleSeparatorKeyDown('left', e)}
+              title="Drag to resize, double-click to reset"
+            />
+          </div>
+        )}
 
         {/* Column 2: Document & Extracted Data Detail (or First-Visit Empty State) */}
         <section className="detail" aria-label="Document">
@@ -661,21 +907,101 @@ export function App() {
           </div>
         </header>
 
-        {/* Detail Body (Viewer + Data Panel) */}
-        <div className="detail-body" id="detail-body" data-view="data">
+        {/* Detail Body (Viewer + Data Panel / Right Rail) */}
+        <div
+          ref={detailBodyRef}
+          className={`detail-body${panelLayout.rightCollapsed ? ' right-collapsed' : ''}`}
+          id="detail-body"
+          data-view="data"
+          style={
+            {
+              '--right-panel-w': `${panelLayout.rightCollapsed ? RAIL_WIDTH_PX : panelLayout.rightWidth}px`,
+            } as React.CSSProperties
+          }
+        >
           <Viewer invoice={currentInvoice} isLoading={isLoadingDetail} />
-          <AuditDrawer
-            invoice={currentInvoice}
-            tab={rightTab}
-            onTabChange={setRightTab}
-            onUpdated={handleInvoiceUpdated}
-            onSaveToast={() => showToast('Changes saved')}
-            onSelectInvoice={(id) => setSelectedId(id)}
-            onSelectDocId={handleSelectDocId}
-            askWorkspaceMeta={askWorkspaceMeta}
-            onRequestImport={() => firstVisitFileInputRef.current?.click()}
-            onShowQueueTab={(f) => setFilter(f)}
-          />
+          {panelLayout.rightCollapsed ? (
+            <aside className="panel-rail right-rail" aria-label="Collapsed right panel">
+              <button
+                type="button"
+                className="rail-btn"
+                onClick={() => expandRightToTab('review')}
+                aria-expanded={false}
+                aria-controls="right-audit-panel"
+                aria-label="Open Review tab"
+                title="Open Review tab (Ctrl/Cmd+Alt+B)"
+              >
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M3 4.5h10M3 8h6M3 11.5h8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                className="rail-btn"
+                onClick={() => expandRightToTab('activity')}
+                aria-expanded={false}
+                aria-controls="right-audit-panel"
+                aria-label="Open Activity tab"
+                title="Open Activity tab"
+              >
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                  <path d="M8 5v3.2l2.2 1.3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                className="rail-btn"
+                onClick={() => expandRightToTab('ask')}
+                aria-expanded={false}
+                aria-controls="right-audit-panel"
+                aria-label="Open Ask Arc tab"
+                title="Open Ask Arc tab (Ctrl/Cmd+J)"
+              >
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M2.5 3.5h11a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H6l-3.5 2.5V4.5a1 1 0 0 1 1-1z" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+                </svg>
+                {askUnread && <span className="rail-unread-dot" aria-label="Unread answer" />}
+              </button>
+            </aside>
+          ) : (
+            <div className="right-pane-slot">
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize review and Ask panel"
+                aria-valuenow={panelLayout.rightWidth}
+                aria-valuemin={RIGHT_MIN_PX}
+                aria-valuemax={RIGHT_MAX_PX}
+                tabIndex={0}
+                className={`panel-resizer right-resizer${draggingSide === 'right' ? ' active' : ''}`}
+                onPointerDown={(e) => startPanelDrag('right', e)}
+                onPointerMove={(e) => movePanelDrag('right', e)}
+                onPointerUp={(e) => endPanelDrag('right', e)}
+                onPointerCancel={(e) => endPanelDrag('right', e)}
+                onDoubleClick={() => resetPanelWidth('right')}
+                onKeyDown={(e) => handleSeparatorKeyDown('right', e)}
+                title="Drag to resize, double-click to reset"
+              />
+              <AuditDrawer
+                invoice={currentInvoice}
+                tab={rightTab}
+                onTabChange={setRightTab}
+                onUpdated={handleInvoiceUpdated}
+                onSaveToast={() => showToast('Changes saved')}
+                onSelectInvoice={(id) => setSelectedId(id)}
+                onSelectDocId={handleSelectDocId}
+                askWorkspaceMeta={askWorkspaceMeta}
+                onRequestImport={() => firstVisitFileInputRef.current?.click()}
+                onShowQueueTab={(f) => setFilter(f)}
+                isCollapsed={panelLayout.rightCollapsed}
+                onToggleCollapse={toggleRightCollapsed}
+                onAnswerArrived={() => {
+                  if (panelLayout.rightCollapsed) setAskUnread(true);
+                }}
+              />
+            </div>
+          )}
         </div>
             </>
           )}

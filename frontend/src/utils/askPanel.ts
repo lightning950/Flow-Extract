@@ -64,10 +64,18 @@ export function getVisibleChatRows(
   };
 }
 
-export function shouldShowSourcesRow(msg: Pick<ChatMessage, 'sources' | 'rows'>): boolean {
+export function shouldShowSourcesRow(msg: Pick<ChatMessage, 'sources' | 'rows' | 'report'>): boolean {
+  if (msg.report) return false;
   const hasTable = Boolean(msg.rows && msg.rows.length > 0);
   if (hasTable) return false;
   return Boolean(msg.sources && msg.sources.length > 0);
+}
+
+export function shouldShowTrailingTable(
+  msg: Pick<ChatMessage, 'complete' | 'error' | 'rows' | 'report'>
+): boolean {
+  if (msg.report) return false;
+  return msg.complete !== false && !msg.error && Boolean(msg.rows && msg.rows.length > 0);
 }
 
 export function appendPendingChatTurn(
@@ -108,7 +116,8 @@ export function resolvePendingChatMessage(
           content: res.answer,
           toolCalls: res.tool_calls,
           sources: res.sources,
-          rows: !isErr && isComplete && kind === 'answer' ? res.rows : [],
+          rows: !isErr && isComplete && kind === 'answer' && !res.report ? res.rows : [],
+          report: !isErr && isComplete && kind === 'answer' ? (res.report ?? null) : null,
           error: isErr,
           complete: isComplete,
           totalMs: res.total_ms,

@@ -70,6 +70,8 @@ interface QueueProps {
   onVisibleIdsChange?: (ids: string[]) => void;
   targetDocToShow?: InvoiceDetailResponse | null;
   onTargetDocHandled?: () => void;
+  isCollapsed?: boolean;
+  onToggleCollapse?: () => void;
 }
 
 export const Queue: React.FC<QueueProps> = ({
@@ -85,6 +87,8 @@ export const Queue: React.FC<QueueProps> = ({
   onVisibleIdsChange,
   targetDocToShow,
   onTargetDocHandled,
+  isCollapsed = false,
+  onToggleCollapse,
 }) => {
   const [search, setSearch] = useState('');
   const [isSearchFocused, setIsSearchFocused] = useState(false);
@@ -449,6 +453,7 @@ export const Queue: React.FC<QueueProps> = ({
 
   return (
     <section
+      id="left-queue-panel"
       className="inbox"
       aria-label="Invoice Queue"
     >
@@ -460,9 +465,26 @@ export const Queue: React.FC<QueueProps> = ({
             <span className="inbox-count-badge">{invoices.length}</span>
           </div>
 
-          {needsReviewCount > 0 && (
-            <span className="badge warn plain">{needsReviewCount} review needed</span>
-          )}
+          <div className="inbox-title-right">
+            {needsReviewCount > 0 && (
+              <span className="badge warn plain">{needsReviewCount} review needed</span>
+            )}
+            {onToggleCollapse && (
+              <button
+                type="button"
+                className="icon-btn panel-collapse-btn"
+                onClick={onToggleCollapse}
+                aria-expanded={!isCollapsed}
+                aria-controls="left-queue-panel"
+                aria-label="Collapse invoice list"
+                title="Collapse invoice list (Ctrl/Cmd+B)"
+              >
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M10 3.5L5.5 8l4.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Search */}

@@ -14,10 +14,12 @@ import {
   getVisibleChatRows,
   resolvePendingChatMessage,
   shouldShowSourcesRow,
+  shouldShowTrailingTable,
 } from '../utils/askPanel';
 import { isNetworkOfflineError, useArcState, type ArcState } from '../utils/arcState';
 import { Arc } from './Arc';
 import { ArcStatus } from './ArcStatus';
+import { AuditReport } from './AuditReport';
 import LatticeLoader from './LatticeLoader';
 
 export interface AskWorkspaceMeta {
@@ -35,6 +37,7 @@ interface AskPanelProps {
   workspaceMeta?: AskWorkspaceMeta;
   onRequestImport?: () => void;
   onShowQueueTab?: (tab: 'REJECTED' | 'NEEDS_REVIEW') => void;
+  onAnswerArrived?: () => void;
 }
 
 const ChatRowsTable: React.FC<{
@@ -96,6 +99,7 @@ export const AskPanel: React.FC<AskPanelProps> = ({
   workspaceMeta,
   onRequestImport,
   onShowQueueTab,
+  onAnswerArrived,
 }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -181,6 +185,7 @@ export const AskPanel: React.FC<AskPanelProps> = ({
         return;
       }
       completeRequest(res);
+      onAnswerArrived?.();
       setIsLoading(false);
     } catch (err: any) {
       if (reqId !== requestIdRef.current || controller.signal.aborted) return;
@@ -470,8 +475,12 @@ export const AskPanel: React.FC<AskPanelProps> = ({
                   </div>
                 )}
 
-                {msg.role === 'assistant' && msg.complete !== false && !msg.error && msg.rows && msg.rows.length > 0 && (
-                  <ChatRowsTable rows={msg.rows} onSelectDocId={onSelectDocId} />
+                {msg.role === 'assistant' && msg.report && (
+                  <AuditReport report={msg.report} onSelectDocId={onSelectDocId} />
+                )}
+
+                {msg.role === 'assistant' && shouldShowTrailingTable(msg) && (
+                  <ChatRowsTable rows={msg.rows!} onSelectDocId={onSelectDocId} />
                 )}
 
                 {msg.role === 'assistant' && shouldShowSourcesRow(msg) && (

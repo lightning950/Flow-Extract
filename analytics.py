@@ -546,6 +546,16 @@ def run_ap_audit(
 
     included_ids = [_doc_id_for(jp, res) for _, jp, res in included]
 
+    # Detect any gaps in DOC-XXXX sequence across all results
+    import re as _re
+    doc_nums: set[int] = set()
+    for _, jp, res in all_results:
+        m = _re.match(r"^DOC-(\d+)$", _doc_id_for(jp, res))
+        if m:
+            doc_nums.add(int(m.group(1)))
+    max_doc_num = max(doc_nums) if doc_nums else 0
+    missing_doc_ids = [f"DOC-{n:04d}" for n in range(1, max_doc_num + 1) if n not in doc_nums]
+
     # 1. Vendors grouped by normalized GSTIN
     vendor_groups: dict[str, dict[str, Any]] = {}
     for _, jp, res in included:
@@ -636,7 +646,9 @@ def run_ap_audit(
             tax_type = "None"
 
         if sub > 0:
-            eff_rate = round((tax_total / sub) * 100, 2)
+            raw_eff_rate = (tax_total / sub) * 100
+            matched_slab = next((std for std in STANDARD_GST_RATES if abs(raw_eff_rate - std) <= 0.05), None)
+            eff_rate = matched_slab if matched_slab is not None else round(raw_eff_rate, 2)
         elif tax_total == 0:
             eff_rate = 0.0
         else:
@@ -996,6 +1008,8 @@ def run_ap_audit(
             "total_spend": total_spend,
             "total_tax": round(sum((res.invoice.tax or 0.0) for _, _, res in included), 2),
             "included_doc_ids": included_ids,
+            "missing_doc_ids": missing_doc_ids,
+            "doc_id_range": f"DOC-0001..DOC-{max_doc_num:04d}" if max_doc_num else "",
             "rejected": {"count": len(rejected_ids), "doc_ids": rejected_ids},
             "duplicates": {"count": len(duplicate_ids), "doc_ids": duplicate_ids},
             "outside_date_range": {"count": len(date_out_ids), "doc_ids": date_out_ids},

@@ -459,7 +459,57 @@ class TestAnalyticsAndRag(unittest.TestCase):
         self.assertIn("DOC-0001", outcome["doc_ids"])
         with patch("chat.load_results", return_value=fake_results):
             rows = chat._build_structured_rows([{"name": "run_ap_audit", "args": {}}], [audit])
-        self.assertEqual([r["document_id"] for r in rows], ["DOC-0001", "DOC-0002", "DOC-0003"])
+        self.assertEqual(rows, [])
+        report = chat._build_report([{"name": "run_ap_audit", "args": {}}], [audit])
+        self.assertEqual(report["scope"]["included_count"], 3)
+
+    def test_audit_three_fixes_gap_gst_bucketing_and_discounted_tax_inclusive_qty_rate(self):
+        from datetime import date
+        from extract import LineItem
+        from validate import check_line_arithmetic
+
+        # (a) DOC-0006 gap detection + (b) 18.01% vs 18.00% slab bucketing within 0.05pp
+        r1 = ExtractionResult(
+            document_id="DOC-0005",
+            invoice=Invoice(
+                vendor_name="V1",
+                invoice_number="INV-5",
+                invoice_date=date(2026, 3, 1),
+                subtotal=100.0,
+                tax=18.0,  # 18.00%
+                total=118.0,
+            ),
+        )
+        r2 = ExtractionResult(
+            document_id="DOC-0007",
+            invoice=Invoice(
+                vendor_name="V1",
+                invoice_number="INV-7",
+                invoice_date=date(2026, 3, 2),
+                subtotal=195.93,
+                tax=35.28,  # 18.0064% -> within 0.05pp of 18.0%
+                total=231.21,
+            ),
+        )
+        fake_results = [(None, Path("4.json"), r1), (None, Path("6.json"), r2)]
+        with patch("analytics.load_results", return_value=fake_results), patch(
+            "rag.get_cached_raw_text", return_value=""
+        ):
+            audit = analytics.run_ap_audit()
+
+        self.assertIn("DOC-0006", audit["scope"]["missing_doc_ids"])
+        self.assertEqual(len(audit["gst"]["totals_by_effective_rate"]), 1)
+        self.assertEqual(audit["gst"]["totals_by_effective_rate"][0]["count"], 2)
+
+        # (c) Discounted tax-inclusive line item (Amazon style: list unit_price 1237.14, subtotal 1200.03, 5% tax 60.00, total 1260.03)
+        inv_disc = Invoice(
+            vendor_name="BLUE TYGA",
+            subtotal=1200.03,
+            tax=60.00,
+            total=1260.03,
+            line_items=[LineItem(description="Jacket", quantity=1.0, unit_price=1237.14, total=1260.03)],
+        )
+        self.assertEqual(check_line_arithmetic(inv_disc), [])
 
 
 if __name__ == "__main__":
