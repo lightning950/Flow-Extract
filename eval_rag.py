@@ -205,6 +205,43 @@ def run_compound_eval() -> None:
     print(f"Compound eval: {passed}/{len(compound_cases)} passed")
 
 
+def run_audit_eval() -> None:
+    """
+    Evaluate the full AP audit question using run_ap_audit, verifying single-tool routing,
+    independent totals from valid invoices, and latency.
+    """
+    valid = filter_valid_results(load_results())
+    expected_count = len(valid)
+    expected_spend = round(sum((res.invoice.total or 0.0) for _, _, res in valid), 2)
+    expected_tax = round(sum((res.invoice.tax or 0.0) for _, _, res in valid), 2)
+
+    q = (
+        "Run a full AP audit of all invoices: summarize vendors, monthly spend, "
+        "GST breakdown, marketplace fees, anomalies, GL categories, and what cannot be determined."
+    )
+    print("\n=== Full AP Audit Eval (1 question) ===")
+    try:
+        res = chat.ask_invoices(q)
+        tools = [tc["name"] for tc in res.get("tool_calls", [])]
+        ans_flat = res.get("answer", "").replace(",", "")
+        has_count = str(expected_count) in ans_flat
+        has_spend_or_tax = (f"{expected_spend:.2f}" in ans_flat) or (f"{expected_tax:.2f}" in ans_flat)
+        ok = (
+            bool(res.get("complete"))
+            and tools == ["run_ap_audit"]
+            and has_count
+            and has_spend_or_tax
+        )
+        status = "PASS" if ok else "FAIL"
+        print(
+            f"  [{status}] Audit ({res.get('total_ms', 0):.0f}ms, tools={tools}, "
+            f"outcome={((res.get('outcome') or {}).get('type'))}) | "
+            f"expected count={expected_count}, spend={expected_spend:.2f}, tax={expected_tax:.2f}"
+        )
+    except Exception as e:
+        print(f"  [FAIL] Audit ERROR: {e}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Evaluate RAG retrieval and analytics tool routing.")
     parser.add_argument("--skip-chat", action="store_true", help="Skip live Gemini tool-routing checks.")
@@ -214,3 +251,4 @@ if __name__ == "__main__":
         run_routing_eval()
         run_exhaustive_eval()
         run_compound_eval()
+        run_audit_eval()

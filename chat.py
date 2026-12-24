@@ -56,7 +56,8 @@ Security & grounding rules:
 - Use the pre-computed `summary` / totals returned by tools; never add up numbers yourself when a tool already provides totals.
 
 Tool selection rules:
-- Use get_spend_summary, get_tax_summary, get_tax_breakdown, check_line_item_totals, list_exceptions, or find_invoices for numbers, sums, totals, taxes, line-item math checks, GL categories, review flags, duplicates, and GST mismatches.
+- Use run_ap_audit(date_from=..., date_to=...) as a SINGLE tool call for any audit, full overview, "review everything", "any discrepancies", or multi-section AP check. Present the tool's tables as returned, include invoice numbers and Document IDs (DOC-XXXX) in every table, and copy the not_determinable list verbatim. You may ONLY say "no anomalies" if every rule in `anomalies` has zero findings, and even then you must name all rules checked.
+- Use get_spend_summary, get_tax_summary, get_tax_breakdown, check_line_item_totals, list_exceptions, or find_invoices for targeted single-metric questions.
 - Use get_spend_summary(group_by="billing_address") or group_by="buyer_name" for spend by billing address or buyer.
 - Use get_tax_breakdown(vendor=..., gl_category=..., exclude_gl_category=..., group_by="document"|"gl_category"|"vendor", date_from=..., date_to=...) for CGST, SGST, IGST, and total tax breakdowns. Use exclude_gl_category for "non-<category>" comparisons in a single call.
 - Use check_line_item_totals() to check whether any invoice has a discrepancy between the sum of its line items and its subtotal/total.
@@ -70,6 +71,7 @@ Tool selection rules:
 - Keep answers concise, plain, and factual."""
 
 TOOL_FUNCTIONS = {
+    "run_ap_audit": analytics.run_ap_audit,
     "get_spend_summary": analytics.get_spend_summary,
     "get_tax_summary": analytics.get_tax_summary,
     "get_tax_breakdown": analytics.get_tax_breakdown,
@@ -81,6 +83,7 @@ TOOL_FUNCTIONS = {
 }
 
 TOOL_DECLARATIONS = [
+    analytics.run_ap_audit,
     analytics.get_spend_summary,
     analytics.get_tax_summary,
     analytics.get_tax_breakdown,
@@ -141,6 +144,7 @@ def _build_structured_rows(tool_calls_log: list[dict[str, Any]], tool_outputs_lo
     rather than trusting model text.
     """
     list_tool_names = {
+        "run_ap_audit",
         "find_invoices",
         "find_text_exact",
         "list_exceptions",
@@ -152,6 +156,12 @@ def _build_structured_rows(tool_calls_log: list[dict[str, Any]], tool_outputs_lo
 
     for tc, out in zip(tool_calls_log, tool_outputs_log):
         if tc.get("name") not in list_tool_names or not isinstance(out, dict):
+            continue
+        if tc.get("name") == "run_ap_audit":
+            for did in (out.get("doc_ids") or []):
+                if did and did not in seen_ids:
+                    seen_ids.add(did)
+                    doc_ids.append(did)
             continue
         entries = (
             out.get("invoices")
@@ -217,6 +227,18 @@ def _build_outcome(tool_calls_log: list[dict[str, Any]], tool_outputs_log: list[
                     "fields": ["line_items", "subtotal", "total"],
                     "count": checked,
                     "doc_ids": [],
+                }
+        elif name == "run_ap_audit":
+            anom_docs = list(out.get("anomaly_doc_ids") or [])
+            anomalies = out.get("anomalies") or []
+            finding_rules = [a.get("rule") for a in anomalies if isinstance(a, dict) and a.get("status") == "findings"]
+            if anom_docs or finding_rules:
+                return {
+                    "type": "review",
+                    "fields": finding_rules or ["ap_audit"],
+                    "count": len(anom_docs),
+                    "doc_ids": anom_docs,
+                    "kind": "ap_audit_findings",
                 }
         elif name == "list_exceptions":
             cnt = int(out.get("count") or 0)
@@ -314,6 +336,9 @@ def _tools_returned_no_results(tool_calls_log: list[dict[str, Any]], tool_output
                 return False
         elif name == "get_tax_summary":
             if out.get("currencies"):
+                return False
+        elif name == "run_ap_audit":
+            if (out.get("scope") or {}).get("included_count", 0) > 0:
                 return False
         elif name == "search_invoice_text":
             if out.get("count", 0) > 0 or out.get("chunks"):

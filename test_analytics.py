@@ -356,6 +356,111 @@ class TestAnalyticsAndRag(unittest.TestCase):
         )
         self.assertIsNone(none_out)
 
+    def test_run_ap_audit_gstin_spelling_missing_gstin_warnings_concentration_and_monthly(self):
+        import chat
+        from datetime import date
+        from validate import ValidationIssue
+
+        r1 = ExtractionResult(
+            document_id="DOC-0001",
+            invoice=Invoice(
+                vendor_name="Clicktech Retail",
+                vendor_gstin="27AAJCC9783E1Z7",
+                invoice_number="INV-101",
+                invoice_date=date(2026, 1, 10),
+                subtotal=1000.0,
+                cgst=90.0,
+                sgst=90.0,
+                tax=180.0,
+                total=1180.0,
+                currency="INR",
+                gl_category="IT Hardware",
+            ),
+            validation_issues=[
+                ValidationIssue(check="line_quantity_times_price", severity="warning", message="qty x price mismatch")
+            ],
+        )
+        r2 = ExtractionResult(
+            document_id="DOC-0002",
+            invoice=Invoice(
+                vendor_name="CLICKTECH RETAIL PRIVATE LIMITED",
+                vendor_gstin="27AAJCC9783E1Z7",
+                invoice_number="INV-102",
+                invoice_date=date(2026, 3, 15),
+                subtotal=500.0,
+                igst=90.0,
+                tax=90.0,
+                total=590.0,
+                currency="INR",
+                gl_category="IT Hardware",
+            ),
+        )
+        r3 = ExtractionResult(
+            document_id="DOC-0003",
+            invoice=Invoice(
+                vendor_name="Local Unregistered Supplier",
+                vendor_gstin=None,
+                invoice_number="INV-103",
+                invoice_date=date(2026, 3, 20),
+                subtotal=100.0,
+                tax=0.0,
+                total=100.0,
+                currency="INR",
+                gl_category="Other",
+            ),
+        )
+        fake_results = [
+            (None, Path("1.json"), r1),
+            (None, Path("2.json"), r2),
+            (None, Path("3.json"), r3),
+        ]
+
+        with patch("analytics.load_results", return_value=fake_results), patch(
+            "rag.get_cached_raw_text", return_value="Payment Mode: UPI\nTransaction ID: TXN123"
+        ):
+            audit = analytics.run_ap_audit()
+
+        # Scope
+        self.assertEqual(audit["scope"]["included_count"], 3)
+        self.assertEqual(audit["doc_ids"], ["DOC-0001", "DOC-0002", "DOC-0003"])
+
+        # Vendors grouped by GSTIN: 2 spell variants under 27AAJCC9783E1Z7, plus NO GSTIN group
+        by_gstin = {v["gstin"]: v for v in audit["vendors"]}
+        self.assertIn("27AAJCC9783E1Z7", by_gstin)
+        self.assertIn("NO GSTIN", by_gstin)
+        self.assertEqual(by_gstin["27AAJCC9783E1Z7"]["count"], 2)
+        self.assertEqual(
+            set(by_gstin["27AAJCC9783E1Z7"]["name_spellings"]),
+            {"Clicktech Retail", "CLICKTECH RETAIL PRIVATE LIMITED"},
+        )
+        self.assertEqual(by_gstin["NO GSTIN"]["doc_ids"], ["DOC-0003"])
+
+        # Monthly chronological ascending with zero-month 2026-02
+        self.assertEqual(
+            [(m["month"], m["count"], m["total"]) for m in audit["monthly"]],
+            [("2026-01", 1, 1180.0), ("2026-02", 0, 0.0), ("2026-03", 2, 690.0)],
+        )
+
+        # Anomalies: concentration (>25%), validation_warnings (line_quantity_times_price), and amount_outliers (not_enough_data)
+        anom_map = {a["rule"]: a for a in audit["anomalies"]}
+        self.assertEqual(anom_map["vendor_concentration"]["status"], "findings")
+        self.assertEqual(anom_map["validation_warnings"]["status"], "findings")
+        self.assertIn("DOC-0001", anom_map["validation_warnings"]["doc_ids"])
+        self.assertEqual(anom_map["amount_outliers"]["status"], "not_enough_data")
+
+        # Raw text unextracted detection
+        raw_fields = {x["field"] for x in audit["not_determinable"]["raw_text_present_not_extracted"]}
+        self.assertIn("payment_mode", raw_fields)
+        self.assertIn("transaction_id", raw_fields)
+
+        # Outcome & structured rows integration in chat.py
+        outcome = chat._build_outcome([{"name": "run_ap_audit", "args": {}}], [audit])
+        self.assertEqual(outcome["type"], "review")
+        self.assertIn("DOC-0001", outcome["doc_ids"])
+        with patch("chat.load_results", return_value=fake_results):
+            rows = chat._build_structured_rows([{"name": "run_ap_audit", "args": {}}], [audit])
+        self.assertEqual([r["document_id"] for r in rows], ["DOC-0001", "DOC-0002", "DOC-0003"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,12 +6,56 @@ Reuses filter_valid_results() from ui_logic.py so all numbers match Totals_by_Cu
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import date
+import statistics
 from typing import Any, Optional
 
 import rag
 from rag import DEFAULT_SEARCH_K
 from ui_logic import filter_valid_results, load_results
-from validate import compute_gst_check
+from validate import compute_gst_check, verify_gstin_checksum
+
+MARKETPLACE_FEE_KEYWORDS: tuple[str, ...] = (
+    "shipping",
+    "delivery",
+    "handling",
+    "commission",
+    "fee",
+    "packaging",
+    "convenience",
+    "platform",
+)
+
+MARKETPLACE_OPERATOR_VENDORS: tuple[str, ...] = (
+    "amazon",
+    "flipkart",
+    "swiggy",
+    "zomato",
+    "meesho",
+    "myntra",
+    "nykaa",
+    "bigbasket",
+    "blinkit",
+    "zepto",
+    "instamart",
+    "uber",
+    "ola",
+)
+
+STANDARD_GST_RATES: set[float] = {0.0, 5.0, 12.0, 18.0, 28.0}
+
+RAW_TEXT_UNEXTRACTED_PATTERNS: dict[str, tuple[str, ...]] = {
+    "payment_mode": ("payment mode", "upi", "qr_code", "card", "netbanking", "cash on delivery", "paytm", "phonepe", "gpay"),
+    "transaction_id": ("transaction id", "txn id", "utr", "rrn", "reference no", "payment id"),
+    "order_id": ("order id", "order number", "order no"),
+    "hsn_sac": ("hsn", "sac"),
+}
+
+SCHEMA_LACKS_CONCEPTS: list[str] = [
+    "payment terms (e.g. Net 30)",
+    "due date",
+    "PO / purchase order number",
+]
 
 
 def _doc_id_for(json_path, res) -> str:
@@ -454,3 +498,527 @@ def search_invoice_text(query: str, k: int = DEFAULT_SEARCH_K) -> dict[str, Any]
     """
     hits = rag.search_invoice_text(query=query, k=k)
     return {"query": query, "count": len(hits), "chunks": hits}
+
+
+def _month_range(start_ym: str, end_ym: str) -> list[str]:
+    sy, sm = map(int, start_ym.split("-"))
+    ey, em = map(int, end_ym.split("-"))
+    months: list[str] = []
+    y, m = sy, sm
+    while (y, m) <= (ey, em):
+        months.append(f"{y:04d}-{m:02d}")
+        m += 1
+        if m > 12:
+            m = 1
+            y += 1
+    return months
+
+
+def run_ap_audit(
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Run a comprehensive deterministic AP audit across valid (non-rejected, non-duplicate) invoices.
+    Returns scope, vendors (by normalized GSTIN), chronological monthly spend (with zero months),
+    GST breakdown, marketplace fees scan, anomaly rules, GL review, and not_determinable gaps.
+    """
+    all_results = load_results()
+    valid_results = filter_valid_results(all_results)
+    valid_paths = {jp for _, jp, _ in valid_results}
+
+    rejected_ids: list[str] = []
+    duplicate_ids: list[str] = []
+    for _, jp, res in all_results:
+        did = _doc_id_for(jp, res)
+        if getattr(res, "rejected", False):
+            rejected_ids.append(did)
+        elif jp not in valid_paths:
+            duplicate_ids.append(did)
+
+    included: list[tuple[Any, Any, Any]] = []
+    date_out_ids: list[str] = []
+    for sp, jp, res in valid_results:
+        if _in_date_range(res.invoice, date_from, date_to):
+            included.append((sp, jp, res))
+        else:
+            date_out_ids.append(_doc_id_for(jp, res))
+
+    included_ids = [_doc_id_for(jp, res) for _, jp, res in included]
+
+    # 1. Vendors grouped by normalized GSTIN
+    vendor_groups: dict[str, dict[str, Any]] = {}
+    for _, jp, res in included:
+        inv = res.invoice
+        did = _doc_id_for(jp, res)
+        inv_num = inv.invoice_number or ""
+        v_name = (inv.vendor_name or "Unknown Vendor").strip()
+        raw_gstin = (getattr(inv, "vendor_gstin", None) or "").strip().upper()
+        key = raw_gstin if raw_gstin else "NO GSTIN"
+
+        if key not in vendor_groups:
+            if raw_gstin:
+                is_valid, reason = verify_gstin_checksum(raw_gstin)
+            else:
+                is_valid, reason = None, "Missing vendor GSTIN"
+            vendor_groups[key] = {
+                "gstin": key,
+                "gstin_valid": is_valid,
+                "gstin_issue": None if is_valid is True else reason,
+                "name_spellings": [],
+                "doc_ids": [],
+                "invoice_numbers": [],
+                "count": 0,
+                "total": 0.0,
+                "currency": (inv.currency or "INR").upper(),
+            }
+        g = vendor_groups[key]
+        if v_name and v_name not in g["name_spellings"]:
+            g["name_spellings"].append(v_name)
+        g["doc_ids"].append(did)
+        g["invoice_numbers"].append(inv_num)
+        g["count"] += 1
+        g["total"] = round(g["total"] + (inv.total or 0.0), 2)
+
+    vendors_list = sorted(vendor_groups.values(), key=lambda r: (-r["total"], r["gstin"]))
+
+    # 2. Monthly chronological ascending with zero months filled
+    month_buckets: dict[str, dict[str, Any]] = {}
+    dated_yms: list[str] = []
+    for _, jp, res in included:
+        inv = res.invoice
+        did = _doc_id_for(jp, res)
+        d_str = _date_iso(inv)
+        ym = d_str[:7] if len(d_str) >= 7 else "Unknown"
+        if ym != "Unknown":
+            dated_yms.append(ym)
+        if ym not in month_buckets:
+            month_buckets[ym] = {"month": ym, "count": 0, "total": 0.0, "doc_ids": []}
+        b = month_buckets[ym]
+        b["count"] += 1
+        b["total"] = round(b["total"] + (inv.total or 0.0), 2)
+        b["doc_ids"].append(did)
+
+    monthly_list: list[dict[str, Any]] = []
+    if dated_yms or (date_from and date_to):
+        start_ym = date_from[:7] if date_from and len(date_from) >= 7 else min(dated_yms)
+        end_ym = date_to[:7] if date_to and len(date_to) >= 7 else max(dated_yms)
+        if start_ym <= end_ym:
+            for ym in _month_range(start_ym, end_ym):
+                monthly_list.append(month_buckets.get(ym, {"month": ym, "count": 0, "total": 0.0, "doc_ids": []}))
+    if "Unknown" in month_buckets:
+        monthly_list.append(month_buckets["Unknown"])
+
+    # 3. GST breakdown
+    gst_docs: list[dict[str, Any]] = []
+    by_tax_type: dict[str, dict[str, Any]] = {}
+    by_eff_rate: dict[str, dict[str, Any]] = {}
+    igst_doc_ids: list[str] = []
+
+    for _, jp, res in included:
+        inv = res.invoice
+        did = _doc_id_for(jp, res)
+        cgst = round(inv.cgst or 0.0, 2)
+        sgst = round(inv.sgst or 0.0, 2)
+        igst = round(inv.igst or 0.0, 2)
+        tax_total = round(inv.tax or 0.0, 2)
+        sub = round(inv.subtotal or 0.0, 2)
+        curr = (inv.currency or "INR").upper()
+
+        if igst > 0 and (cgst > 0 or sgst > 0):
+            tax_type = "Mixed"
+        elif igst > 0:
+            tax_type = "IGST"
+            igst_doc_ids.append(did)
+        elif cgst > 0 or sgst > 0:
+            tax_type = "CGST+SGST"
+        else:
+            tax_type = "None"
+
+        if sub > 0:
+            eff_rate = round((tax_total / sub) * 100, 2)
+        elif tax_total == 0:
+            eff_rate = 0.0
+        else:
+            eff_rate = None
+
+        gst_docs.append({
+            "document_id": did,
+            "invoice_number": inv.invoice_number or "",
+            "vendor": inv.vendor_name or "Unknown Vendor",
+            "cgst": cgst,
+            "sgst": sgst,
+            "igst": igst,
+            "tax_total": tax_total,
+            "subtotal": sub,
+            "effective_rate": eff_rate,
+            "tax_type": tax_type,
+            "currency": curr,
+        })
+
+        tt = by_tax_type.setdefault(tax_type, {"tax_type": tax_type, "count": 0, "cgst": 0.0, "sgst": 0.0, "igst": 0.0, "tax_total": 0.0, "doc_ids": []})
+        tt["count"] += 1
+        tt["cgst"] = round(tt["cgst"] + cgst, 2)
+        tt["sgst"] = round(tt["sgst"] + sgst, 2)
+        tt["igst"] = round(tt["igst"] + igst, 2)
+        tt["tax_total"] = round(tt["tax_total"] + tax_total, 2)
+        tt["doc_ids"].append(did)
+
+        rate_label = f"{eff_rate:.2f}%" if eff_rate is not None else "Unknown"
+        rl = by_eff_rate.setdefault(rate_label, {"effective_rate": rate_label, "count": 0, "tax_total": 0.0, "doc_ids": []})
+        rl["count"] += 1
+        rl["tax_total"] = round(rl["tax_total"] + tax_total, 2)
+        rl["doc_ids"].append(did)
+
+    # 4. Marketplace fees scan
+    total_line_items = 0
+    fee_matches: list[dict[str, Any]] = []
+    operator_matches: list[dict[str, Any]] = []
+    for _, jp, res in included:
+        inv = res.invoice
+        did = _doc_id_for(jp, res)
+        v_name = inv.vendor_name or "Unknown Vendor"
+        v_low = v_name.lower()
+        for op in MARKETPLACE_OPERATOR_VENDORS:
+            if op in v_low:
+                operator_matches.append({
+                    "document_id": did,
+                    "invoice_number": inv.invoice_number or "",
+                    "vendor": v_name,
+                    "matched_operator": op,
+                })
+                break
+        for li in (inv.line_items or []):
+            total_line_items += 1
+            desc = li.description or ""
+            desc_low = desc.lower()
+            matched_kw = next((kw for kw in MARKETPLACE_FEE_KEYWORDS if kw in desc_low), None)
+            if matched_kw:
+                fee_matches.append({
+                    "document_id": did,
+                    "invoice_number": inv.invoice_number or "",
+                    "vendor": v_name,
+                    "description": desc,
+                    "total": li.total,
+                    "matched_keyword": matched_kw,
+                })
+
+    marketplace_fees = {
+        "keywords": list(MARKETPLACE_FEE_KEYWORDS),
+        "total_line_items_checked": total_line_items,
+        "line_item_match_count": len(fee_matches),
+        "line_item_matches": fee_matches,
+        "operator_vendor_matches": operator_matches,
+        "summary": f"{len(fee_matches)} of {total_line_items} line items matched",
+    }
+
+    # 5. Anomalies
+    anomalies: list[dict[str, Any]] = []
+    total_spend = round(sum((res.invoice.total or 0.0) for _, _, res in included), 2)
+
+    # 5a. Vendor concentration > 25%
+    if len(included) < 2 or total_spend <= 0:
+        anomalies.append({
+            "rule": "vendor_concentration",
+            "status": "not_enough_data",
+            "reason": "Not enough data (requires at least 2 invoices with positive spend).",
+            "doc_ids": [],
+            "details": [],
+        })
+    else:
+        conc_details = []
+        conc_docs: list[str] = []
+        for vg in vendors_list:
+            share = vg["total"] / total_spend
+            if share > 0.25:
+                conc_details.append({
+                    "gstin": vg["gstin"],
+                    "vendor": vg["name_spellings"][0] if vg["name_spellings"] else vg["gstin"],
+                    "share_pct": round(share * 100, 1),
+                    "total": vg["total"],
+                    "doc_ids": vg["doc_ids"],
+                })
+                for d in vg["doc_ids"]:
+                    if d not in conc_docs:
+                        conc_docs.append(d)
+        anomalies.append({
+            "rule": "vendor_concentration",
+            "status": "findings" if conc_docs else "clear",
+            "reason": (
+                f"{len(conc_details)} vendor(s) exceed 25% of total spend ({total_spend:.2f})."
+                if conc_docs
+                else "No vendor exceeds 25% of total spend."
+            ),
+            "doc_ids": conc_docs,
+            "details": conc_details,
+        })
+
+    # 5b. Effective tax rate outside {0, 5, 12, 18, 28}
+    non_std_details = []
+    non_std_docs: list[str] = []
+    for gd in gst_docs:
+        er = gd["effective_rate"]
+        if er is None or not any(abs(er - std) <= 0.5 for std in STANDARD_GST_RATES):
+            non_std_docs.append(gd["document_id"])
+            non_std_details.append({
+                "document_id": gd["document_id"],
+                "invoice_number": gd["invoice_number"],
+                "effective_rate": er,
+            })
+    anomalies.append({
+        "rule": "non_standard_gst_rate",
+        "status": "findings" if non_std_docs else "clear",
+        "reason": (
+            f"{len(non_std_docs)} invoice(s) have an effective tax rate outside {{0, 5, 12, 18, 28}}%."
+            if non_std_docs
+            else "All invoices match standard GST slabs {0, 5, 12, 18, 28}%."
+        ),
+        "doc_ids": non_std_docs,
+        "details": non_std_details,
+    })
+
+    # 5c & 5d. Same-vendor invoices within 7 days or repeated identical amounts
+    by_vendor_docs: dict[str, list[tuple[str, str, Optional[date], float]]] = defaultdict(list)
+    for _, jp, res in included:
+        inv = res.invoice
+        did = _doc_id_for(jp, res)
+        vkey = (getattr(inv, "vendor_gstin", None) or inv.vendor_name or "unknown").strip().lower()
+        d_obj = inv.invoice_date if isinstance(inv.invoice_date, date) else None
+        by_vendor_docs[vkey].append((did, inv.invoice_number or "", d_obj, round(inv.total or 0.0, 2)))
+
+    within_7_docs: list[str] = []
+    within_7_details: list[dict[str, Any]] = []
+    repeat_amt_docs: list[str] = []
+    repeat_amt_details: list[dict[str, Any]] = []
+
+    for vkey, entries in by_vendor_docs.items():
+        dated_entries = sorted([e for e in entries if e[2] is not None], key=lambda x: x[2])
+        for i in range(len(dated_entries) - 1):
+            d1, num1, dt1, _ = dated_entries[i]
+            d2, num2, dt2, _ = dated_entries[i + 1]
+            delta = (dt2 - dt1).days
+            if delta <= 7:
+                for d in (d1, d2):
+                    if d not in within_7_docs:
+                        within_7_docs.append(d)
+                within_7_details.append({"doc_ids": [d1, d2], "invoice_numbers": [num1, num2], "days_apart": delta})
+
+        amt_map: dict[float, list[tuple[str, str]]] = defaultdict(list)
+        for did, num, _, amt in entries:
+            amt_map[amt].append((did, num))
+        for amt, pairs in amt_map.items():
+            if len(pairs) >= 2:
+                dids = [p[0] for p in pairs]
+                for d in dids:
+                    if d not in repeat_amt_docs:
+                        repeat_amt_docs.append(d)
+                repeat_amt_details.append({"amount": amt, "doc_ids": dids, "invoice_numbers": [p[1] for p in pairs]})
+
+    anomalies.append({
+        "rule": "same_vendor_within_7_days",
+        "status": "findings" if within_7_docs else "clear",
+        "reason": (
+            f"{len(within_7_details)} same-vendor invoice pair(s) dated within 7 days."
+            if within_7_docs
+            else "No same-vendor invoices dated within 7 days."
+        ),
+        "doc_ids": within_7_docs,
+        "details": within_7_details,
+    })
+    anomalies.append({
+        "rule": "repeated_identical_amounts",
+        "status": "findings" if repeat_amt_docs else "clear",
+        "reason": (
+            f"{len(repeat_amt_details)} repeated identical amount group(s) from the same vendor."
+            if repeat_amt_docs
+            else "No repeated identical amounts from the same vendor."
+        ),
+        "doc_ids": repeat_amt_docs,
+        "details": repeat_amt_details,
+    })
+
+    # 5e. Amount outliers (robust z-score, only for groups of 5+)
+    totals_with_ids = [(_doc_id_for(jp, res), res.invoice.invoice_number or "", round(res.invoice.total or 0.0, 2)) for _, jp, res in included]
+    if len(totals_with_ids) < 5:
+        anomalies.append({
+            "rule": "amount_outliers",
+            "status": "not_enough_data",
+            "reason": "Not enough data (requires at least 5 invoices for robust z-score).",
+            "doc_ids": [],
+            "details": [],
+        })
+    else:
+        vals = [t[2] for t in totals_with_ids]
+        med = statistics.median(vals)
+        mad = statistics.median([abs(v - med) for v in vals])
+        if mad == 0:
+            anomalies.append({
+                "rule": "amount_outliers",
+                "status": "not_enough_data",
+                "reason": "Not enough data (median absolute deviation is 0).",
+                "doc_ids": [],
+                "details": [],
+            })
+        else:
+            out_docs: list[str] = []
+            out_details: list[dict[str, Any]] = []
+            for did, num, val in totals_with_ids:
+                rz = round(0.6745 * (val - med) / mad, 2)
+                if abs(rz) > 3.5:
+                    out_docs.append(did)
+                    out_details.append({"document_id": did, "invoice_number": num, "total": val, "robust_z": rz})
+            anomalies.append({
+                "rule": "amount_outliers",
+                "status": "findings" if out_docs else "clear",
+                "reason": (
+                    f"{len(out_docs)} amount outlier(s) with |robust_z| > 3.5."
+                    if out_docs
+                    else "No amount outliers (|robust_z| <= 3.5 across all invoices)."
+                ),
+                "doc_ids": out_docs,
+                "details": out_details,
+            })
+
+    # 5f. Date outliers or future dates
+    today = date.today()
+    dated_list = [
+        (_doc_id_for(jp, res), res.invoice.invoice_number or "", res.invoice.invoice_date)
+        for _, jp, res in included
+        if isinstance(res.invoice.invoice_date, date)
+    ]
+    date_anom_docs: list[str] = []
+    date_anom_details: list[dict[str, Any]] = []
+    if len(dated_list) < 2:
+        anomalies.append({
+            "rule": "date_outliers_or_future",
+            "status": "not_enough_data",
+            "reason": "Not enough data (requires at least 2 dated invoices).",
+            "doc_ids": [],
+            "details": [],
+        })
+    else:
+        ordinals = sorted(d[2].toordinal() for d in dated_list)
+        med_ord = ordinals[len(ordinals) // 2]
+        for did, num, dt in dated_list:
+            if dt > today:
+                date_anom_docs.append(did)
+                date_anom_details.append({"document_id": did, "invoice_number": num, "date": dt.isoformat(), "issue": "future_date"})
+            elif len(dated_list) >= 3 and abs(dt.toordinal() - med_ord) > 365:
+                date_anom_docs.append(did)
+                date_anom_details.append({"document_id": did, "invoice_number": num, "date": dt.isoformat(), "issue": "outside_cluster_gt_365d"})
+        anomalies.append({
+            "rule": "date_outliers_or_future",
+            "status": "findings" if date_anom_docs else "clear",
+            "reason": (
+                f"{len(date_anom_docs)} invoice(s) have future or >365-day outlier dates."
+                if date_anom_docs
+                else "No future dates or >365-day date outliers."
+            ),
+            "doc_ids": date_anom_docs,
+            "details": date_anom_details,
+        })
+
+    # 5g. Every validate.py warning (including line_quantity_times_price)
+    val_docs: list[str] = []
+    val_details: list[dict[str, Any]] = []
+    for _, jp, res in included:
+        issues = res.validation_issues or []
+        if issues:
+            did = _doc_id_for(jp, res)
+            val_docs.append(did)
+            for iss in issues:
+                val_details.append({
+                    "document_id": did,
+                    "invoice_number": res.invoice.invoice_number or "",
+                    "check": getattr(iss, "check", "unknown"),
+                    "severity": getattr(iss, "severity", "warning"),
+                    "message": getattr(iss, "message", ""),
+                })
+    anomalies.append({
+        "rule": "validation_warnings",
+        "status": "findings" if val_docs else "clear",
+        "reason": (
+            f"{len(val_details)} validation warning(s) across {len(val_docs)} document(s)."
+            if val_docs
+            else "Zero validation warnings across included documents."
+        ),
+        "doc_ids": val_docs,
+        "details": val_details,
+    })
+
+    # 6. GL review
+    gl_review = [
+        {
+            "document_id": _doc_id_for(jp, res),
+            "invoice_number": res.invoice.invoice_number or "",
+            "vendor": res.invoice.vendor_name or "Unknown Vendor",
+            "gl_category": getattr(res.invoice, "gl_category", None) or "Other",
+            "first_line_item": res.invoice.line_items[0].description if res.invoice.line_items else "",
+        }
+        for _, jp, res in included
+    ]
+
+    # 7. Not determinable (computed from data)
+    checked_fields = ("vendor_gstin", "buyer_gstin", "buyer_name", "billing_address", "place_of_supply", "invoice_date", "invoice_number", "subtotal", "tax", "total")
+    missing_fields_per_doc: list[dict[str, Any]] = []
+    raw_text_unextracted: dict[str, list[str]] = defaultdict(list)
+
+    for sp, jp, res in included:
+        inv = res.invoice
+        did = _doc_id_for(jp, res)
+        missing = [f for f in checked_fields if getattr(inv, f, None) in (None, "")]
+        if missing:
+            missing_fields_per_doc.append({
+                "document_id": did,
+                "invoice_number": inv.invoice_number or "",
+                "missing": missing,
+            })
+        raw_low = rag.get_cached_raw_text(sp, jp, res).lower()
+        for field_key, kws in RAW_TEXT_UNEXTRACTED_PATTERNS.items():
+            if any(kw in raw_low for kw in kws):
+                raw_text_unextracted[field_key].append(did)
+
+    anomaly_doc_ids: list[str] = []
+    for a in anomalies:
+        if a["status"] == "findings":
+            for d in a["doc_ids"]:
+                if d not in anomaly_doc_ids:
+                    anomaly_doc_ids.append(d)
+
+    return {
+        "excluded_rule": "Excludes rejected and duplicate invoices (matches Totals_by_Currency)",
+        "doc_ids": included_ids,
+        "anomaly_doc_ids": anomaly_doc_ids,
+        "scope": {
+            "total_count": len(all_results),
+            "included_count": len(included),
+            "excluded_count": len(rejected_ids) + len(duplicate_ids) + len(date_out_ids),
+            "total_spend": total_spend,
+            "total_tax": round(sum((res.invoice.tax or 0.0) for _, _, res in included), 2),
+            "included_doc_ids": included_ids,
+            "rejected": {"count": len(rejected_ids), "doc_ids": rejected_ids},
+            "duplicates": {"count": len(duplicate_ids), "doc_ids": duplicate_ids},
+            "outside_date_range": {"count": len(date_out_ids), "doc_ids": date_out_ids},
+            "date_from": date_from,
+            "date_to": date_to,
+        },
+        "vendors": vendors_list,
+        "monthly": monthly_list,
+        "gst": {
+            "documents": gst_docs,
+            "totals_by_tax_type": list(by_tax_type.values()),
+            "totals_by_effective_rate": list(by_eff_rate.values()),
+            "igst_doc_ids": igst_doc_ids,
+        },
+        "marketplace_fees": marketplace_fees,
+        "anomalies": anomalies,
+        "gl_review": gl_review,
+        "not_determinable": {
+            "missing_fields_per_doc": missing_fields_per_doc,
+            "raw_text_present_not_extracted": [
+                {"field": k, "doc_ids": v, "count": len(v)}
+                for k, v in sorted(raw_text_unextracted.items())
+            ],
+            "schema_lacks": list(SCHEMA_LACKS_CONCEPTS),
+        },
+    }
