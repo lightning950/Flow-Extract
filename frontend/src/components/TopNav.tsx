@@ -136,14 +136,14 @@ export const TopNav: React.FC<TopNavProps> = ({
     }, 500);
   };
 
-  // Auto-revert finished (0 failures) after ~2s, cancelled after ~2.5s
+  // Auto-revert finished (0 failures) after ~3.5s, cancelled after ~3.5s
   useEffect(() => {
     if (bulkState.status === 'finished' && bulkState.failed === 0) {
-      const t = setTimeout(() => onResetUpload(), 2000);
+      const t = setTimeout(() => onResetUpload(), 3500);
       return () => clearTimeout(t);
     }
     if (bulkState.status === 'cancelled') {
-      const t = setTimeout(() => onResetUpload(), 2500);
+      const t = setTimeout(() => onResetUpload(), 3500);
       return () => clearTimeout(t);
     }
   }, [bulkState.status, bulkState.failed, onResetUpload]);

@@ -429,23 +429,22 @@ def generate_export_excel(
         buyer_gstin = getattr(inv, "buyer_gstin", None) or getattr(inv, "customer_gstin", None) or ""
         pos = getattr(inv, "place_of_supply", None) or ""
 
+        source_display_name = src_path.stem if src_path else json_path.stem
+
         row_dict: dict[str, Any] = {
             "Document ID": doc_id,
-            "Source File Name": json_path.stem,
-            "Source Type": src_path.suffix.lower().replace(".", "") if src_path else "",
+            "Source File Name": source_display_name,
             "Vendor": inv.vendor_name or "",
             "Invoice Number": inv.invoice_number or "",
             "Date": date_val,
             "Currency": (inv.currency or "INR").upper(),
+            "Status": status,
             "Document Type": doc_type,
             "GL Category": gl_cat,
             "Vendor GSTIN": inv.vendor_gstin or "",
             "Buyer GSTIN": buyer_gstin,
             "Place of Supply": pos,
             "GST Check": gst_status,
-        }
-
-        row_dict.update({
             "Subtotal": inv.subtotal,
             "Discount": disc_val,
             "CGST": inv.cgst,
@@ -455,13 +454,13 @@ def generate_export_excel(
             "Rounding / Fees": round_val,
             "Total Amount": inv.total,
             "Difference": None,  # Will be populated with live Excel formula below
-            "Status": status,
             "Rejection Reason": rej_reason,
             "Duplicate Of": duplicate_of,
             "Issues Count": len(res.validation_issues),
             "Line Items Count": len(inv.line_items),
+            "Source Type": src_path.suffix.lower().replace(".", "") if src_path else "",
             "Model Used": res.model_used or "gemini",
-        })
+        }
         inv_rows.append(row_dict)
 
         for idx, item in enumerate(inv.line_items, 1):
@@ -473,7 +472,7 @@ def generate_export_excel(
 
             item_rows.append({
                 "Document ID": doc_id,
-                "Source File Name": json_path.stem,
+                "Source File Name": source_display_name,
                 "Invoice Number": inv.invoice_number or "",
                 "Vendor": inv.vendor_name or "",
                 "Invoice Date": date_val,
@@ -492,7 +491,13 @@ def generate_export_excel(
     output_buffer = io.BytesIO()
     with pd.ExcelWriter(output_buffer, engine="openpyxl") as writer:
         df_inv = pd.DataFrame(inv_rows)
-        df_items = pd.DataFrame(item_rows)
+        item_columns = [
+            "Document ID", "Source File Name", "Invoice Number", "Vendor",
+            "Invoice Date", "Currency", "Line #", "Description", "GL Category",
+            "Quantity", "Unit Price", "Line Pre-Tax Amount", "Line Tax Amount",
+            "Line Total", "Grouped With",
+        ]
+        df_items = pd.DataFrame(item_rows) if item_rows else pd.DataFrame(columns=item_columns)
 
         # Drop columns that are empty for every exported row (preserving core formula/status columns)
         def _is_col_empty(series: pd.Series) -> bool:
@@ -585,8 +590,10 @@ def generate_export_excel(
                 elif col_name == "Date":
                     cell.number_format = "DD-MMM-YYYY"
                     cell.alignment = Alignment(horizontal="center")
-                elif col_name in {"Currency", "Status", "Source Type", "Document Type", "GL Category", "Place of Supply", "GST Check"}:
-                    cell.alignment = Alignment(horizontal="center")
+                elif col_name in {"Currency", "Status", "Source Type", "Document Type", "GL Category", "Place of Supply"}:
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                elif col_name in {"Vendor", "GST Check", "Rejection Reason"}:
+                    cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
 
         # Conditional formatting rule on Difference column for dynamic spreadsheet recalculations
         if summary_max_row >= 2:
@@ -654,11 +661,13 @@ def generate_export_excel(
                 cell.alignment = Alignment(horizontal="right")
 
         spend_note_row = len(category_pairs) + 3
+        ws_spend.merge_cells(start_row=spend_note_row, start_column=1, end_row=spend_note_row, end_column=6)
         ws_spend.cell(
             row=spend_note_row,
             column=1,
             value="* Note: Spend totals exclude rejected invoices and duplicate records.",
         ).font = Font(name="Segoe UI", size=9, italic=True, color="52525B")
+        ws_spend.row_dimensions[spend_note_row].height = 20
 
         # -------------------------------------------------------------
         # 3. Totals_by_Currency Sheet
@@ -709,11 +718,13 @@ def generate_export_excel(
                 cell.alignment = Alignment(horizontal="right")
 
         totals_note_row = len(currencies) + 3
+        ws_totals.merge_cells(start_row=totals_note_row, start_column=1, end_row=totals_note_row, end_column=5)
         ws_totals.cell(
             row=totals_note_row,
             column=1,
             value="* Note: Totals exclude rejected invoices and duplicate records.",
         ).font = Font(name="Segoe UI", size=9, italic=True, color="52525B")
+        ws_totals.row_dimensions[totals_note_row].height = 20
 
         # -------------------------------------------------------------
         # 4. Itemized_Lines Sheet Formatting
@@ -774,6 +785,7 @@ def generate_export_excel(
         # Apply header formatting, borders, and column widths across all sheets
         all_sheets = [ws_sum, ws_spend, ws_totals, ws_items, ws_info]
         for ws in all_sheets:
+            ws.row_dimensions[1].height = 28
             for col in range(1, ws.max_column + 1):
                 cell = ws.cell(row=1, column=col)
                 cell.fill = header_fill
@@ -789,23 +801,41 @@ def generate_export_excel(
                     if not cell.font or cell.font.color is None or cell.font.color.rgb != "991B1B":
                         cell.font = regular_font
                     cell.border = border_thin
+                    if ws == ws_info:
+                        cell.alignment = Alignment(horizontal="left", vertical="center")
 
             for col in ws.columns:
                 col_letter = get_column_letter(col[0].column)
                 header_val = str(col[0].value or "")
-                max_len = max(len(str(cell.value or "")) for cell in col if cell.row <= 100)
+                max_len = len(header_val)
+                for cell in col:
+                    if cell.row == 1 or cell.row > 100:
+                        continue
+                    if (ws == ws_totals and cell.row == totals_note_row) or (ws == ws_spend and cell.row == spend_note_row):
+                        continue
+                    v = cell.value
+                    if v is None:
+                        continue
+                    s = str(v)
+                    # Do not let raw Excel formulas inflate column widths
+                    if s.startswith("="):
+                        max_len = max(max_len, 14)
+                    else:
+                        max_len = max(max_len, len(s))
 
                 # Cap widths sensibly - no 50-wide columns
-                if header_val in {"File Name", "Source File Name", "Invoice ID", "Document ID", "GL Category", "GST Check", "Place of Supply"}:
-                    ws.column_dimensions[col_letter].width = min(max(max_len + 4, 16), 28)
-                elif header_val == "Description":
-                    ws.column_dimensions[col_letter].width = min(max(max_len + 3, 16), 34)
+                if header_val in {"Currency", "Line #", "Status"}:
+                    ws.column_dimensions[col_letter].width = min(max(max_len + 4, 12), 18)
+                elif header_val in {"File Name", "Source File Name", "Invoice ID", "Document ID", "GL Category", "Place of Supply"}:
+                    ws.column_dimensions[col_letter].width = min(max(max_len + 4, 16), 30)
+                elif header_val in {"GST Check", "Description"}:
+                    ws.column_dimensions[col_letter].width = min(max(max_len + 3, 18), 40)
                 elif header_val in {"Vendor", "Rejection Reason", "Duplicate Of"}:
-                    ws.column_dimensions[col_letter].width = min(max(max_len + 3, 14), 28)
+                    ws.column_dimensions[col_letter].width = min(max(max_len + 3, 16), 32)
                 elif header_val in {"Property", "Value"}:
-                    ws.column_dimensions[col_letter].width = min(max(max_len + 4, 18), 38)
+                    ws.column_dimensions[col_letter].width = min(max(max_len + 4, 20), 42)
                 else:
-                    ws.column_dimensions[col_letter].width = min(max(max_len + 3, 12), 24)
+                    ws.column_dimensions[col_letter].width = min(max(max_len + 4, 14), 24)
 
     return output_buffer.getvalue()
 
