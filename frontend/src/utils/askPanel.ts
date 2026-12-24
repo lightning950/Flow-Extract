@@ -6,6 +6,11 @@ export type AskWorkspaceState = 'empty_workspace' | 'no_valid_invoices' | 'ready
 export const TABLE_PREVIEW_LIMIT = 5;
 export const MAX_QUESTION_CHARS = 1000;
 export const CHAR_WARN_THRESHOLD = 800;
+export const SLOW_PENDING_THRESHOLD_MS = 8000;
+
+export function getWorkingLoaderLabel(isSlowPending: boolean): string {
+  return isSlowPending ? 'Still working, this one needs a few steps' : 'Thinking';
+}
 
 export function toggleAskTab(current: RightPanelTab): RightPanelTab {
   return current === 'ask' ? 'review' : 'ask';

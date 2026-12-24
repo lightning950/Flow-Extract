@@ -39,6 +39,11 @@ def _output_snapshot() -> tuple[tuple[str, int], ...]:
     return tuple((jp.name, jp.stat().st_mtime_ns) for jp in sorted(OUTPUT_DIR.glob("*.json")))
 
 
+def get_output_version() -> str:
+    """Return a deterministic version string for the current output/ files."""
+    return f"{OUTPUT_DIR}:{hash(_output_snapshot())}"
+
+
 def invalidate_results_cache() -> None:
     """Clear the in-memory load_results cache (called on upload, edit, reject, restore, delete)."""
     with _results_cache_lock:

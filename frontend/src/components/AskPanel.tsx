@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { ChatMessage, ChatRow, ChatRowsTotals } from '../types';
-import { askInvoices } from '../api/client';
+import { askInvoicesStream } from '../api/client';
 import { formatDisplayDate, formatMoney } from '../utils/format';
 import {
   MAX_QUESTION_CHARS,
@@ -12,10 +12,12 @@ import {
   failPendingChatMessage,
   getCharacterCountState,
   getVisibleChatRows,
+  getWorkingLoaderLabel,
   resolvePendingChatMessage,
   shouldShowSourcesRow,
   shouldShowTrailingTable,
   sortChatRows,
+  SLOW_PENDING_THRESHOLD_MS,
   type ChatTableSortKey,
 } from '../utils/askPanel';
 import { isNetworkOfflineError, useArcState, type ArcState } from '../utils/arcState';
@@ -177,6 +179,7 @@ export const AskPanel: React.FC<AskPanelProps> = ({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [isSlowPending, setIsSlowPending] = useState(false);
   const [lastQuestion, setLastQuestion] = useState<string | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -231,6 +234,15 @@ export const AskPanel: React.FC<AskPanelProps> = ({
   }, [isActive, isEmptyWorkspace]);
 
   useEffect(() => {
+    if (!isLoading) {
+      setIsSlowPending(false);
+      return;
+    }
+    const t = setTimeout(() => setIsSlowPending(true), SLOW_PENDING_THRESHOLD_MS);
+    return () => clearTimeout(t);
+  }, [isLoading]);
+
+  useEffect(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
@@ -247,7 +259,34 @@ export const AskPanel: React.FC<AskPanelProps> = ({
     abortRef.current = controller;
 
     try {
-      const res = await askInvoices(q, historyPayload, controller.signal);
+      const res = await askInvoicesStream(
+        q,
+        historyPayload,
+        {
+          onData: (dataPayload) => {
+            if (reqId !== requestIdRef.current || controller.signal.aborted) return;
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantId
+                  ? {
+                      ...m,
+                      rows: dataPayload.report ? [] : (dataPayload.rows || []),
+                      rowsTotals: dataPayload.report ? null : (dataPayload.rows_totals ?? null),
+                      report: dataPayload.report ?? null,
+                    }
+                  : m
+              )
+            );
+          },
+          onDelta: (partialText) => {
+            if (reqId !== requestIdRef.current || controller.signal.aborted) return;
+            setMessages((prev) =>
+              prev.map((m) => (m.id === assistantId ? { ...m, content: partialText } : m))
+            );
+          },
+        },
+        controller.signal
+      );
       if (reqId !== requestIdRef.current || controller.signal.aborted) return;
 
       setMessages((prev) => resolvePendingChatMessage(prev, assistantId, res, q));
@@ -265,10 +304,10 @@ export const AskPanel: React.FC<AskPanelProps> = ({
       const navOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
       const offline = isNetworkOfflineError(err, navOnline);
       const detail = offline
-        ? 'You appear to be offline. Your draft and question are preserved.'
+        ? "I'm offline right now. Your draft and question are saved."
         : err?.response?.data?.detail ||
           err?.message ||
-          'Could not complete the request. Please click Retry.';
+          "I couldn't complete that request. Click Retry to try again.";
       failRequest(err);
       setMessages((prev) => failPendingChatMessage(prev, assistantId, detail, q));
       setIsLoading(false);
@@ -336,13 +375,23 @@ export const AskPanel: React.FC<AskPanelProps> = ({
       return (
         <div className="chat-system-row">
           <span className="chat-indexing-text">
-            Indexing {msg.total ?? 0} invoices...
+            I'm indexing {msg.total ?? 0} invoices...
           </span>
         </div>
       );
     }
 
+    if (msg.loaderStatus === 'done') {
+      return (
+        <div className="chat-msg-loader is-done" aria-hidden="true" />
+      );
+    }
+
     if (msg.loaderStatus) {
+      const label =
+        msg.loaderStatus === 'working'
+          ? getWorkingLoaderLabel(isSlowPending)
+          : 'Thinking';
       return (
         <div className={`chat-msg-loader${msg.content ? ' has-content' : ''}`}>
           <LatticeLoader
@@ -354,10 +403,10 @@ export const AskPanel: React.FC<AskPanelProps> = ({
             gap={2}
             fontSize={13}
             glow={false}
-            showTimer
-            label="Thinking"
-            doneLabel="Done in"
-            errorLabel={msg.complete === false ? 'Stopped after' : 'Failed after'}
+            showTimer={false}
+            label={label}
+            doneLabel=""
+            errorLabel="Stopped"
             doneColor="var(--ok-fg)"
             errorColor={msg.complete === false ? 'var(--warn-fg)' : 'var(--err-fg)'}
           />
@@ -394,9 +443,9 @@ export const AskPanel: React.FC<AskPanelProps> = ({
           workspaceState === 'empty_workspace' ? (
             <div className="chat-empty chat-system-card">
               <Arc state={arcState} size="welcome" />
-              <h4 className="chat-empty-title">No invoices yet</h4>
+              <h4 className="chat-empty-title">Hi, I'm Arc.</h4>
               <p className="chat-empty-desc">
-                Import PDF or image invoices to start asking questions about spend, tax, and review items.
+                I don't see any invoices yet. Import PDF or image invoices so I can check spend, taxes, and review items.
               </p>
               {onRequestImport && (
                 <button
@@ -411,9 +460,9 @@ export const AskPanel: React.FC<AskPanelProps> = ({
           ) : workspaceState === 'no_valid_invoices' ? (
             <div className="chat-empty chat-system-card">
               <Arc state={arcState} size="welcome" />
-              <h4 className="chat-empty-title">No valid invoices to analyze</h4>
+              <h4 className="chat-empty-title">I can't analyze any invoices right now.</h4>
               <p className="chat-empty-desc">
-                {workspaceMeta?.rejectedCount ?? 0} rejected and {workspaceMeta?.duplicateCount ?? 0} duplicate invoices are currently excluded.
+                {workspaceMeta?.rejectedCount ?? 0} rejected and {workspaceMeta?.duplicateCount ?? 0} duplicate invoices are excluded. Restore or review them first.
               </p>
               <div className="chat-system-actions">
                 {onShowQueueTab && (
@@ -440,6 +489,7 @@ export const AskPanel: React.FC<AskPanelProps> = ({
             <div className="chat-empty">
               <div className="chat-welcome-hero">
                 <Arc state={arcState} size="welcome" interactive />
+                <h4 className="chat-empty-title">Hi, I'm Arc.</h4>
                 <p className="chat-welcome-line">
                   {workspaceMeta
                     ? `Ask anything about your ${workspaceMeta.validCount} ${workspaceMeta.validCount === 1 ? 'invoice' : 'invoices'}`
@@ -607,7 +657,7 @@ export const AskPanel: React.FC<AskPanelProps> = ({
             ref={inputRef}
             rows={1}
             className="chat-input chat-textarea"
-            placeholder={isEmptyWorkspace ? 'Import an invoice to start asking' : 'Ask a question about your invoices...'}
+            placeholder={isEmptyWorkspace ? 'Import an invoice to start asking' : 'Ask Arc about your invoices'}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onFocus={() => setIsFocused(true)}

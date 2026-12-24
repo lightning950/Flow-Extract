@@ -24,7 +24,7 @@ from typing import Any, Optional
 import pymupdf as fitz
 from fastapi import FastAPI, File, HTTPException, Query, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from api.explainers import humanize_confidence_warning, humanize_issue
@@ -111,12 +111,89 @@ def chat_with_invoices(body: ChatRequest):
         return {
             "kind": "error",
             "error_code": "server_error",
-            "answer": "Could not process your request right now. Please click Retry.",
+            "answer": "I couldn't process your request right now. Please click Retry.",
             "tool_calls": [],
             "sources": [],
             "rows": [],
             "complete": False,
         }
+
+
+@app.post("/api/chat/stream")
+def chat_with_invoices_stream(body: ChatRequest):
+    """Stream Arc's response over SSE: status -> data (rows/report) -> delta -> final."""
+    import queue as _queue
+
+    q_events: _queue.Queue[tuple[str, dict[str, Any]] | None] = _queue.Queue()
+
+    def _emit(ev: dict[str, Any]) -> None:
+        ev_type = str(ev.get("type") or "message")
+        q_events.put((ev_type, ev))
+
+    def _worker() -> None:
+        try:
+            res = invoice_chat.ask_invoices(body.message, history=body.history, on_event=_emit)
+            # Ensure pre-model/error responses also emit a final event
+            if res.get("kind") in {"empty_workspace", "no_valid_invoices", "indexing", "error"}:
+                q_events.put((
+                    "final",
+                    {
+                        "type": "final",
+                        "kind": res.get("kind"),
+                        "answer": res.get("answer", ""),
+                        "complete": res.get("complete", True),
+                        "outcome": res.get("outcome"),
+                        "sources": res.get("sources") or [],
+                        "tool_calls": res.get("tool_calls") or [],
+                        "counts": res.get("counts"),
+                        "done": res.get("done"),
+                        "total": res.get("total"),
+                        "error_code": res.get("error_code"),
+                        "total_ms": res.get("total_ms"),
+                    },
+                ))
+        except ValueError as ve:
+            q_events.put((
+                "final",
+                {
+                    "type": "final",
+                    "kind": "error",
+                    "answer": str(ve),
+                    "complete": False,
+                    "sources": [],
+                    "tool_calls": [],
+                },
+            ))
+        except Exception:
+            q_events.put((
+                "final",
+                {
+                    "type": "final",
+                    "kind": "error",
+                    "answer": "I couldn't process your request right now. Please click Retry.",
+                    "complete": False,
+                    "sources": [],
+                    "tool_calls": [],
+                },
+            ))
+        finally:
+            q_events.put(None)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+    def _gen():
+        while True:
+            item = q_events.get()
+            if item is None:
+                break
+            ev_type, payload = item
+            yield f"event: {ev_type}\ndata: {json.dumps(payload)}\n\n"
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/metrics")

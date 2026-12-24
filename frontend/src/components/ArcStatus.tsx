@@ -88,7 +88,7 @@ export const ArcStatus: React.FC<ArcStatusProps> = ({
           </>
         ) : (
           <span className="arc-status-placeholder" aria-hidden="true">
-            Ask about spend, taxes, or review checks
+            FlowExtract assistant
           </span>
         )}
       </div>

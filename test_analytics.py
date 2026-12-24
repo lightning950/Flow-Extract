@@ -278,14 +278,22 @@ class TestAnalyticsAndRag(unittest.TestCase):
         self.assertEqual(res_idx["done"], 3)
         self.assertEqual(res_idx["total"], 11)
 
-        # 4. Greeting / thanks (no model call)
+        # 4. Greeting / identity routes to model with tools disabled + low thinking + low max_output_tokens
+        greet_resp = SimpleNamespace(
+            candidates=[SimpleNamespace(content=SimpleNamespace(parts=[]))],
+            text="I'm Arc, FlowExtract's assistant.",
+        )
         with patch("chat.load_results", return_value=[(None, Path("2.json"), r_ok1)]), patch(
             "chat.rag.get_index_status", return_value={"in_progress": False, "done": 0, "total": 0}
-        ):
+        ), patch("chat._call_model_turn", return_value=greet_resp) as mock_turn:
             res_hi = chat.ask_invoices("hi!")
-            res_thx = chat.ask_invoices("Thanks")
+            res_who = chat.ask_invoices("who are you?")
         self.assertEqual(res_hi["kind"], "greeting")
-        self.assertEqual(res_thx["kind"], "greeting")
+        self.assertEqual(res_who["kind"], "greeting")
+        self.assertEqual(mock_turn.call_args.kwargs.get("config") or mock_turn.call_args.args[1].tools, None)
+        self.assertEqual(mock_turn.call_args.args[1].max_output_tokens, 180)
+        self.assertIn("I'm Arc", chat._build_stable_system_prompt())
+        self.assertIn(chat.extract.MODEL_CHAIN[0], chat._build_stable_system_prompt())
 
         # 5. Input > 1000 chars rejected
         with self.assertRaises(ValueError):
@@ -602,6 +610,45 @@ class TestAnalyticsAndRag(unittest.TestCase):
                 server.SAMPLES_DIR = orig_samp
                 server._reserved_doc_nums.clear()
                 server._reserved_stems.clear()
+
+    def test_single_call_template_summary_answer_cache_and_sse_events(self):
+        import chat
+        from types import SimpleNamespace
+
+        chat.invalidate_answer_cache()
+        r1 = ExtractionResult(
+            document_id="DOC-0001",
+            invoice=Invoice(vendor_name="V1", invoice_number="INV-1", subtotal=100.0, tax=18.0, total=118.0, currency="INR"),
+        )
+        fake_res = [(None, Path("1.json"), r1)]
+        fc = SimpleNamespace(name="find_invoices", args={"sort_by": "total", "order": "desc"})
+        tool_turn = SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(function_call=fc)]))], text=None)
+
+        events: list[dict] = []
+        with patch("chat.load_results", return_value=fake_res), patch("analytics.load_results", return_value=fake_res), patch(
+            "chat.rag.get_index_status", return_value={"in_progress": False, "done": 0, "total": 0}
+        ), patch("chat.get_output_version", return_value="v1"), patch(
+            "chat._call_model_turn", return_value=tool_turn
+        ) as mock_turn:
+            # 1st call: only 1 model turn (2nd call skipped via template summary!)
+            res1 = chat.ask_invoices("list invoices sorted by total", on_event=events.append)
+            self.assertEqual(mock_turn.call_count, 1)
+            self.assertIn("1 documents", res1["answer"])
+            self.assertEqual([e["type"] for e in events], ["status", "data", "delta", "final"])
+
+            # 2nd call with same version: cache hit -> 0 model calls!
+            res2 = chat.ask_invoices("list invoices sorted by total")
+            self.assertEqual(mock_turn.call_count, 1)
+            self.assertTrue(res2.get("cached"))
+
+        # Version change invalidates cache -> 1 model call again
+        with patch("chat.load_results", return_value=fake_res), patch("analytics.load_results", return_value=fake_res), patch(
+            "chat.rag.get_index_status", return_value={"in_progress": False, "done": 0, "total": 0}
+        ), patch("chat.get_output_version", return_value="v2"), patch(
+            "chat._call_model_turn", return_value=tool_turn
+        ) as mock_turn2:
+            chat.ask_invoices("list invoices sorted by total")
+            self.assertEqual(mock_turn2.call_count, 1)
 
 
 if __name__ == "__main__":

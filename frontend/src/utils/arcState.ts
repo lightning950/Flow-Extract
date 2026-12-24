@@ -141,8 +141,8 @@ export function useArcState(initialOnline?: boolean) {
         if (prevOffline) {
           setLastOutcome({
             type: 'back_online',
-            text: 'Back online',
-            announcement: 'Back online. Click Retry to resend your question.',
+            text: "I'm back online.",
+            announcement: "I'm back online. Click Retry to resend your question.",
           });
         }
         return false;
@@ -155,8 +155,8 @@ export function useArcState(initialOnline?: boolean) {
       setIsCheckingPastThreshold(false);
       setLastOutcome({
         type: 'offline',
-        text: 'Offline. Your draft is saved.',
-        announcement: 'You are offline. Your draft is preserved.',
+        text: "I'm offline right now. Your draft is saved.",
+        announcement: "I'm offline right now. Your draft is saved.",
       });
     };
 
@@ -197,8 +197,8 @@ export function useArcState(initialOnline?: boolean) {
         setWasOffline(true);
         setLastOutcome({
           type: 'offline',
-          text: 'Offline. Your draft is saved.',
-          announcement: 'Connection lost. Your draft is preserved.',
+          text: "I'm offline right now. Your draft is saved.",
+          announcement: "I'm offline right now. Your draft is saved.",
         });
       } else {
         const msg =

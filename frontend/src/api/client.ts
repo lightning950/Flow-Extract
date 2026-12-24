@@ -145,3 +145,100 @@ export const askInvoices = async (
   );
   return data;
 };
+
+export interface ChatStreamCallbacks {
+  onStatus?: (text: string) => void;
+  onData?: (payload: {
+    rows?: ChatResponse['rows'];
+    rows_totals?: ChatResponse['rows_totals'];
+    report?: ChatResponse['report'];
+  }) => void;
+  onDelta?: (text: string) => void;
+}
+
+export const askInvoicesStream = async (
+  message: string,
+  history: Array<{ role: string; content: string }> = [],
+  callbacks: ChatStreamCallbacks = {},
+  signal?: AbortSignal
+): Promise<ChatResponse> => {
+  const resp = await fetch('/api/chat/stream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message, history }),
+    signal,
+  });
+  if (!resp.ok || !resp.body) {
+    throw new Error(`Request failed (${resp.status})`);
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let streamedAnswer = '';
+  let streamedRows: ChatResponse['rows'] = [];
+  let streamedTotals: ChatResponse['rows_totals'] = null;
+  let streamedReport: ChatResponse['report'] = null;
+  let finalEvent: any = null;
+
+  const processBlock = (block: string) => {
+    const lines = block.split('\n');
+    let evType = 'message';
+    let dataStr = '';
+    for (const line of lines) {
+      if (line.startsWith('event:')) evType = line.slice(6).trim();
+      else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+    }
+    if (!dataStr) return;
+    const payload = JSON.parse(dataStr);
+    if (evType === 'status') {
+      callbacks.onStatus?.(payload.text || '');
+    } else if (evType === 'data') {
+      streamedRows = payload.rows || [];
+      streamedTotals = payload.rows_totals ?? null;
+      streamedReport = payload.report ?? null;
+      callbacks.onData?.({
+        rows: streamedRows,
+        rows_totals: streamedTotals,
+        report: streamedReport,
+      });
+    } else if (evType === 'delta') {
+      const txt = payload.text || '';
+      streamedAnswer += txt;
+      callbacks.onDelta?.(streamedAnswer);
+    } else if (evType === 'final') {
+      finalEvent = payload;
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let idx = buffer.indexOf('\n\n');
+    while (idx !== -1) {
+      const block = buffer.slice(0, idx);
+      buffer = buffer.slice(idx + 2);
+      if (block.trim()) processBlock(block);
+      idx = buffer.indexOf('\n\n');
+    }
+  }
+  if (buffer.trim()) processBlock(buffer);
+
+  return {
+    kind: finalEvent?.kind || 'answer',
+    answer: finalEvent?.answer ?? streamedAnswer,
+    tool_calls: finalEvent?.tool_calls || [],
+    sources: finalEvent?.sources || [],
+    rows: streamedRows,
+    rows_totals: streamedTotals,
+    report: streamedReport,
+    outcome: finalEvent?.outcome ?? null,
+    complete: finalEvent?.complete ?? true,
+    total_ms: finalEvent?.total_ms,
+    counts: finalEvent?.counts,
+    done: finalEvent?.done,
+    total: finalEvent?.total,
+    error_code: finalEvent?.error_code,
+  };
+};

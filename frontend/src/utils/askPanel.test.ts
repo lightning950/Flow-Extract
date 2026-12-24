@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   CHAR_WARN_THRESHOLD,
   MAX_QUESTION_CHARS,
+  SLOW_PENDING_THRESHOLD_MS,
   TABLE_PREVIEW_LIMIT,
   appendPendingChatTurn,
   buildDynamicStarterPrompts,
@@ -10,6 +11,7 @@ import {
   failPendingChatMessage,
   getCharacterCountState,
   getVisibleChatRows,
+  getWorkingLoaderLabel,
   resolvePendingChatMessage,
   shouldShowSourcesRow,
   shouldShowTrailingTable,
@@ -183,5 +185,20 @@ describe('askPanel helpers', () => {
     assert.deepEqual(sortChatRows(rows, null, 'desc').map((r) => r.document_id), ['DOC-0003', 'DOC-0002', 'DOC-0001']);
     assert.deepEqual(sortChatRows(rows, 'total', 'desc').map((r) => r.document_id), ['DOC-0001', 'DOC-0002', 'DOC-0003']);
     assert.deepEqual(sortChatRows(rows, 'total', 'asc').map((r) => r.document_id), ['DOC-0002', 'DOC-0003', 'DOC-0001']);
+  });
+
+  it('uses 8s threshold for slow pending label and removes Done in / Failed after text from AskPanel', () => {
+    assert.equal(SLOW_PENDING_THRESHOLD_MS, 8000);
+    assert.equal(getWorkingLoaderLabel(false), 'Thinking');
+    assert.equal(getWorkingLoaderLabel(true), 'Still working, this one needs a few steps');
+
+    const askSrc = fs.readFileSync(
+      path.resolve(import.meta.dirname, '..', 'components', 'AskPanel.tsx'),
+      'utf-8'
+    );
+    assert.ok(askSrc.includes('showTimer={false}'));
+    assert.equal(askSrc.includes('Done in'), false);
+    assert.equal(askSrc.includes('Failed after'), false);
+    assert.ok(askSrc.includes('errorLabel="Stopped"'));
   });
 });

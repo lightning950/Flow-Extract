@@ -529,6 +529,14 @@ kbd {
   color: var(--text-3);
   display: flex;
   align-items: center;
+  transition: opacity 180ms ease-out, max-height 180ms ease-out;
+  max-height: 28px;
+}
+.chat-msg-loader.is-done {
+  opacity: 0;
+  max-height: 0;
+  overflow: hidden;
+  margin: 0;
 }
 .nav-arc-btn {
   min-height: 44px;
