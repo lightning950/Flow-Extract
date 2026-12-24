@@ -238,10 +238,11 @@ class TestAnalyticsAndRag(unittest.TestCase):
         )
 
         # Return tool calls for MAX_TOOL_TURNS, then the tools-disabled summary response
+        dummy_valid = [(None, Path("dummy.json"), ExtractionResult(document_id="DOC-0001", invoice=Invoice(vendor_name="V", total=100.0)))]
         side_effects = [tool_resp] * chat.MAX_TOOL_TURNS + [summary_resp]
         with patch("chat._call_model_turn", side_effect=side_effects), patch(
-            "analytics.load_results", return_value=[]
-        ):
+            "chat.load_results", return_value=dummy_valid
+        ), patch("analytics.load_results", return_value=[]):
             res = chat.ask_invoices("Complex question")
 
         self.assertEqual(res["complete"], False)
@@ -531,17 +532,28 @@ class TestAnalyticsAndRag(unittest.TestCase):
         import chat
         from datetime import date
 
-        # 1. Real 11 sample invoices descending and ascending by total
-        desc = analytics.find_invoices(sort_by="total", order="desc")
-        self.assertEqual(
-            [r["total"] for r in desc["invoices"]],
-            [3598.0, 1893.0, 1260.03, 949.0, 939.0, 868.0, 759.0, 446.5, 399.0, 231.21, 195.02],
-        )
-        asc = analytics.find_invoices(sort_by="total", order="asc")
-        self.assertEqual(
-            [r["total"] for r in asc["invoices"]],
-            [195.02, 231.21, 399.0, 446.5, 759.0, 868.0, 939.0, 949.0, 1260.03, 1893.0, 3598.0],
-        )
+        # 1. Sample 11 invoices descending and ascending by total (fallback to synthetic in CI when output/ is absent)
+        expected_desc = [3598.0, 1893.0, 1260.03, 949.0, 939.0, 868.0, 759.0, 446.5, 399.0, 231.21, 195.02]
+        if analytics.load_results():
+            desc = analytics.find_invoices(sort_by="total", order="desc")
+            asc = analytics.find_invoices(sort_by="total", order="asc")
+        else:
+            synth_11 = [
+                (
+                    None,
+                    Path(f"{i}.json"),
+                    ExtractionResult(
+                        document_id=f"DOC-{i:04d}",
+                        invoice=Invoice(vendor_name=f"Vendor {i}", total=amt),
+                    ),
+                )
+                for i, amt in enumerate([399.0, 3598.0, 195.02, 939.0, 1893.0, 231.21, 868.0, 1260.03, 446.5, 949.0, 759.0], 1)
+            ]
+            with patch("analytics.load_results", return_value=synth_11):
+                desc = analytics.find_invoices(sort_by="total", order="desc")
+                asc = analytics.find_invoices(sort_by="total", order="asc")
+        self.assertEqual([r["total"] for r in desc["invoices"]], expected_desc)
+        self.assertEqual([r["total"] for r in asc["invoices"]], list(reversed(expected_desc)))
         self.assertEqual(desc["totals"]["count"], 11)
         self.assertEqual(desc["totals"]["total"], 11537.76)
 

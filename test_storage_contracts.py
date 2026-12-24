@@ -56,13 +56,14 @@ class _SharedRepoContractMixin:
         seq1 = self.repos.invoices.allocate_doc_seq(self.ws_a)
         self.repos.invoices.create_queued(self.ws_a, "inv_c1", seq1, "hash_c1", "c1.pdf", "application/pdf")
 
-        self.repos.chunks.replace_invoice_chunks(self.ws_a, "inv_c1", [(0, "hello solar", [1.0, 0.0, 0.0])], "model-a")
-        self.repos.chunks.replace_invoice_chunks(self.ws_a, "inv_c1", [(0, "hello solar", [1.0, 0.0, 0.0])], "model-a")
+        vec_a = [1.0, 0.0, 0.0] + [0.0] * 765
+        self.repos.chunks.replace_invoice_chunks(self.ws_a, "inv_c1", [(0, "hello solar", vec_a)], "model-a")
+        self.repos.chunks.replace_invoice_chunks(self.ws_a, "inv_c1", [(0, "hello solar", vec_a)], "model-a")
         # Querying with a different embed_model returns empty (never mixes models)
-        self.assertEqual(self.repos.chunks.search(self.ws_a, [1.0, 0.0, 0.0], "model-b", k=5), [])
-        hits = self.repos.chunks.search(self.ws_a, [1.0, 0.0, 0.0], "model-a", k=5)
+        self.assertEqual(self.repos.chunks.search(self.ws_a, vec_a, "model-b", k=5), [])
+        hits = self.repos.chunks.search(self.ws_a, vec_a, "model-a", k=5)
         self.assertEqual(len(hits), 1)
-        self.assertEqual(self.repos.chunks.search(self.ws_b, [1.0, 0.0, 0.0], "model-a", k=5), [])
+        self.assertEqual(self.repos.chunks.search(self.ws_b, vec_a, "model-a", k=5), [])
 
         self.repos.chat.append_message(self.ws_a, {"role": "user", "content": "Hi Arc"})
         self.assertEqual(len(self.repos.chat.list_messages(self.ws_a)), 1)
@@ -152,9 +153,27 @@ class TestPostgresBackendContracts(unittest.TestCase, _SharedRepoContractMixin):
         seq = self.repos.invoices.allocate_doc_seq(self.ws_a)
         self.repos.invoices.create_queued(self.ws_a, "inv_rls", seq, "hash_rls", "rls.pdf", "application/pdf")
 
+        # Superusers bypass FORCE ROW LEVEL SECURITY in Postgres; switch to a non-superuser role to verify RLS
+        with self.pm.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    DO $$
+                    BEGIN
+                        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rls_tester') THEN
+                            CREATE ROLE rls_tester NOSUPERUSER NOBYPASSRLS NOLOGIN;
+                        END IF;
+                    END $$;
+                    """
+                )
+                cur.execute("GRANT USAGE ON SCHEMA public TO rls_tester")
+                cur.execute("GRANT SELECT, DELETE ON TABLE invoices TO rls_tester")
+            conn.commit()
+
         # Unfiltered SELECT under ws_b's RLS context must return 0 rows from ws_a
         with self.pm.tenant_tx(self.ws_b) as conn:
             with conn.cursor() as cur:
+                cur.execute("SET LOCAL ROLE rls_tester")
                 cur.execute("SELECT id FROM invoices")
                 self.assertEqual(cur.fetchall(), [])
                 cur.execute("DELETE FROM invoices WHERE id = %s", ("inv_rls",))
@@ -173,14 +192,15 @@ class TestAuthLimitsAndRequirements(unittest.TestCase):
         from storage.files_backend import build_files_repos
 
         repos = build_files_repos()
+        valid_png = b"\x89PNG\r\n\x1a\n" + b"123"
         with patch("jobs.get_repos", return_value=repos):
-            err_big = invoice_jobs.check_upload_limits("default", 6 * 1024 * 1024, "big.png", b"123")
+            err_big = invoice_jobs.check_upload_limits("default", 6 * 1024 * 1024, "big.png", valid_png)
             self.assertIn("5 MB", err_big)
 
         with patch("jobs.get_repos", return_value=repos), patch.object(
             repos.usage, "global_db_bytes", return_value=800 * 1024 * 1024
         ):
-            err_cap = invoice_jobs.check_upload_limits("default", 1024, "ok.png", b"123")
+            err_cap = invoice_jobs.check_upload_limits("default", 1024, "ok.png", valid_png)
             self.assertIn("shared storage limit", err_cap)
 
     def test_prod_requirements_exclude_torch_and_sentence_transformers(self):
