@@ -1,0 +1,22 @@
+[
+  {
+    "id": "3e5bcb30-0bd0-4503-9a61-d8611086cab7",
+    "workspace_id": "ws_contract_test_a",
+    "invoice_id": "inv_j1",
+    "status": "failed",
+    "attempts": 3,
+    "last_error": "final err",
+    "locked_at": null,
+    "created_at": "2026-12-24T12:16:37.234684+00:00"
+  },
+  {
+    "id": "e346e0a7-4f2a-4d6d-98c7-c30d89b7f8b9",
+    "workspace_id": "ws_contract_test_a",
+    "invoice_id": "inv_j1",
+    "status": "failed",
+    "attempts": 3,
+    "last_error": "final err",
+    "locked_at": null,
+    "created_at": "2026-12-24T12:39:39.732740+00:00"
+  }
+]

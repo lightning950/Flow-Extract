@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { ChatMessage, ChatRow, ChatRowsTotals } from '../types';
-import { askInvoicesStream } from '../api/client';
+import { askInvoicesStream, clearChatHistory, fetchChatHistory } from '../api/client';
 import { formatDisplayDate, formatMoney } from '../utils/format';
 import {
   MAX_QUESTION_CHARS,
@@ -220,6 +220,32 @@ export const AskPanel: React.FC<AskPanelProps> = ({
   const charState = useMemo(() => getCharacterCountState(input), [input]);
 
   useEffect(() => {
+    let cancelled = false;
+    fetchChatHistory()
+      .then((hist) => {
+        if (cancelled || !hist || hist.length === 0) return;
+        const mapped: ChatMessage[] = hist.map((m) => ({
+          id: m.id,
+          role: m.role,
+          content: m.content,
+          kind: m.payload?.kind,
+          toolCalls: m.payload?.tool_calls,
+          sources: m.payload?.sources,
+          rows: m.payload?.report ? [] : m.payload?.rows,
+          rowsTotals: m.payload?.report ? null : (m.payload?.rows_totals ?? null),
+          report: m.payload?.report ?? null,
+          complete: m.payload?.complete,
+          loaderStatus: m.role === 'assistant' ? 'done' : undefined,
+        }));
+        setMessages(mapped);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
     return () => {
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
       abortRef.current?.abort();
@@ -423,7 +449,21 @@ export const AskPanel: React.FC<AskPanelProps> = ({
         <div className="arc-header-row">
           <Arc state={arcState} size="header" />
           <div className="arc-header-text">
-            <h3 className="ask-panel-title">Arc</h3>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <h3 className="ask-panel-title">Arc</h3>
+              {messages.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => {
+                    setMessages([]);
+                    void clearChatHistory().catch(() => {});
+                  }}
+                >
+                  Clear
+                </button>
+              )}
+            </div>
             <ArcStatus
               status={lastOutcome}
               onOpenDocId={onSelectDocId}

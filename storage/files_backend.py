@@ -1,0 +1,665 @@
+"""
+Local filesystem implementation of FlowExtract storage ports ('files' backend).
+Preserves exact existing directory layout for 'default' workspace and isolates
+named workspaces under .workspaces/<workspace_id>/ for contract tests & local multi-tenancy.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import threading
+import uuid
+from typing import Any, Optional
+
+from storage.ports import (
+    AuditRepo,
+    BlobStore,
+    ChatRepo,
+    ChunkRepo,
+    InvoiceRecord,
+    InvoiceRepo,
+    JobRecord,
+    JobRepo,
+    RepoBundle,
+    UsageRepo,
+    WorkspaceRecord,
+    WorkspaceRepo,
+)
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_WORKSPACE_ID = "default"
+_LOCK = threading.RLock()
+
+
+def _ws_dirs(workspace_id: str) -> dict[str, Path]:
+    if workspace_id == DEFAULT_WORKSPACE_ID:
+        return {
+            "base": ROOT_DIR,
+            "samples": Path(os.environ.get("FLOWEXTRACT_SAMPLES_DIR", str(ROOT_DIR / "samples"))),
+            "output": Path(os.environ.get("FLOWEXTRACT_OUTPUT_DIR", str(ROOT_DIR / "output"))),
+            "audit": Path(os.environ.get("INVOICE_AUDIT_DIR", str(ROOT_DIR / "audit"))),
+            "meta": ROOT_DIR / ".local_state",
+        }
+    base = ROOT_DIR / ".workspaces" / workspace_id
+    return {
+        "base": base,
+        "samples": base / "samples",
+        "output": base / "output",
+        "audit": base / "audit",
+        "meta": base / ".meta",
+    }
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _cosine_sim(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return -1.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0 or nb == 0:
+        return -1.0
+    return dot / (na * nb)
+
+
+class FilesWorkspaceRepo:
+    def _meta_file(self, workspace_id: str) -> Path:
+        return _ws_dirs(workspace_id)["meta"] / "workspace.json"
+
+    def get_or_create(self, workspace_id: str) -> WorkspaceRecord:
+        with _LOCK:
+            mf = self._meta_file(workspace_id)
+            if mf.exists():
+                d = json.loads(mf.read_text(encoding="utf-8"))
+                return WorkspaceRecord(**d)
+            mf.parent.mkdir(parents=True, exist_ok=True)
+            now = _now_iso()
+            rec = WorkspaceRecord(id=workspace_id, created_at=now, last_active_at=now)
+            mf.write_text(json.dumps(rec.__dict__), encoding="utf-8")
+            return rec
+
+    def get(self, workspace_id: str) -> Optional[WorkspaceRecord]:
+        with _LOCK:
+            mf = self._meta_file(workspace_id)
+            if not mf.exists():
+                return None
+            return WorkspaceRecord(**json.loads(mf.read_text(encoding="utf-8")))
+
+    def touch_last_active(self, workspace_id: str, min_interval_seconds: int = 600) -> bool:
+        with _LOCK:
+            rec = self.get_or_create(workspace_id)
+            last_dt = datetime.fromisoformat(rec.last_active_at)
+            now_dt = datetime.now(timezone.utc)
+            if (now_dt - last_dt).total_seconds() < min_interval_seconds:
+                return False
+            rec.last_active_at = now_dt.isoformat()
+            self._meta_file(workspace_id).write_text(json.dumps(rec.__dict__), encoding="utf-8")
+            return True
+
+    def delete_workspace(self, workspace_id: str) -> bool:
+        with _LOCK:
+            if workspace_id == DEFAULT_WORKSPACE_ID:
+                return False
+            base = _ws_dirs(workspace_id)["base"]
+            if base.exists():
+                shutil.rmtree(base, ignore_errors=True)
+                return True
+            return False
+
+    def delete_inactive_older_than(self, days: int = 7) -> int:
+        with _LOCK:
+            ws_root = ROOT_DIR / ".workspaces"
+            if not ws_root.exists():
+                return 0
+            cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+            deleted = 0
+            for d in list(ws_root.iterdir()):
+                if not d.is_dir():
+                    continue
+                mf = d / ".meta" / "workspace.json"
+                if not mf.exists():
+                    continue
+                try:
+                    data = json.loads(mf.read_text(encoding="utf-8"))
+                    if datetime.fromisoformat(data["last_active_at"]) < cutoff:
+                        shutil.rmtree(d, ignore_errors=True)
+                        deleted += 1
+                except Exception:
+                    continue
+            return deleted
+
+
+class FilesInvoiceRepo:
+    def allocate_doc_seq(self, workspace_id: str) -> int:
+        with _LOCK:
+            out_dir = _ws_dirs(workspace_id)["output"]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            seq_file = out_dir / ".doc_seq"
+            max_seq = 0
+            if seq_file.exists():
+                try:
+                    max_seq = int(seq_file.read_text(encoding="utf-8").strip() or "0")
+                except Exception:
+                    max_seq = 0
+            max_disk = 0
+            for p in out_dir.glob("*.json"):
+                try:
+                    did = str(json.loads(p.read_text(encoding="utf-8")).get("document_id") or "")
+                    if did.startswith("DOC-") and did[4:].isdigit():
+                        max_disk = max(max_disk, int(did[4:]))
+                except Exception:
+                    continue
+            nxt = max(max_seq, max_disk) + 1
+            seq_file.write_text(str(nxt), encoding="utf-8")
+            return nxt
+
+    def _meta_index_path(self, workspace_id: str) -> Path:
+        return _ws_dirs(workspace_id)["meta"] / "invoices_meta.json"
+
+    def _load_meta(self, workspace_id: str) -> dict[str, dict[str, Any]]:
+        p = self._meta_index_path(workspace_id)
+        if not p.exists():
+            return {}
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+
+    def _save_meta(self, workspace_id: str, meta: dict[str, dict[str, Any]]) -> None:
+        p = self._meta_index_path(workspace_id)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    def find_by_content_hash(self, workspace_id: str, content_hash: str) -> Optional[InvoiceRecord]:
+        with _LOCK:
+            for rec in self.list_all(workspace_id):
+                if rec.content_hash == content_hash:
+                    return rec
+            return None
+
+    def create_queued(
+        self,
+        workspace_id: str,
+        invoice_id: str,
+        doc_seq: int,
+        content_hash: str,
+        file_name: str,
+        mime: str,
+    ) -> InvoiceRecord:
+        with _LOCK:
+            meta = self._load_meta(workspace_id)
+            now = _now_iso()
+            doc_id = f"DOC-{doc_seq:04d}"
+            entry = {
+                "id": invoice_id,
+                "workspace_id": workspace_id,
+                "doc_seq": doc_seq,
+                "document_id": doc_id,
+                "content_hash": content_hash,
+                "status": "queued",
+                "file_name": file_name,
+                "mime": mime,
+                "created_at": now,
+                "last_error": None,
+            }
+            meta[invoice_id] = entry
+            self._save_meta(workspace_id, meta)
+            return InvoiceRecord(extracted=None, raw_text="", **entry)
+
+    def save_extracted(
+        self,
+        workspace_id: str,
+        invoice_id: str,
+        extracted: dict[str, Any],
+        raw_text: str = "",
+        status: str = "ready",
+        last_error: Optional[str] = None,
+    ) -> Optional[InvoiceRecord]:
+        with _LOCK:
+            dirs = _ws_dirs(workspace_id)
+            dirs["output"].mkdir(parents=True, exist_ok=True)
+            jp = dirs["output"] / f"{invoice_id}.json"
+            jp.write_text(json.dumps(extracted, indent=2), encoding="utf-8")
+            if raw_text:
+                (dirs["output"] / f"{invoice_id}.txt").write_text(raw_text, encoding="utf-8")
+            meta = self._load_meta(workspace_id)
+            if invoice_id in meta:
+                meta[invoice_id]["status"] = status
+                meta[invoice_id]["last_error"] = last_error
+                self._save_meta(workspace_id, meta)
+            return self.get(workspace_id, invoice_id)
+
+    def set_status(
+        self,
+        workspace_id: str,
+        invoice_id: str,
+        status: str,
+        last_error: Optional[str] = None,
+    ) -> None:
+        with _LOCK:
+            meta = self._load_meta(workspace_id)
+            if invoice_id in meta:
+                meta[invoice_id]["status"] = status
+                meta[invoice_id]["last_error"] = last_error
+                self._save_meta(workspace_id, meta)
+
+    def get(self, workspace_id: str, invoice_id: str) -> Optional[InvoiceRecord]:
+        with _LOCK:
+            dirs = _ws_dirs(workspace_id)
+            meta = self._load_meta(workspace_id)
+            jp = dirs["output"] / f"{invoice_id}.json"
+            tp = dirs["output"] / f"{invoice_id}.txt"
+            extracted = json.loads(jp.read_text(encoding="utf-8")) if jp.exists() else None
+            raw_text = tp.read_text(encoding="utf-8") if tp.exists() else ""
+            m = meta.get(invoice_id)
+            if not m and extracted is None:
+                return None
+            if m:
+                return InvoiceRecord(
+                    id=invoice_id,
+                    workspace_id=workspace_id,
+                    doc_seq=m["doc_seq"],
+                    document_id=m["document_id"],
+                    content_hash=m["content_hash"],
+                    status=m["status"],
+                    extracted=extracted,
+                    raw_text=raw_text,
+                    file_name=m["file_name"],
+                    mime=m["mime"],
+                    created_at=m["created_at"],
+                    last_error=m.get("last_error"),
+                )
+            did = str((extracted or {}).get("document_id") or f"DOC-{invoice_id}")
+            seq = int(did[4:]) if did.startswith("DOC-") and did[4:].isdigit() else 0
+            return InvoiceRecord(
+                id=invoice_id,
+                workspace_id=workspace_id,
+                doc_seq=seq,
+                document_id=did,
+                content_hash="",
+                status="ready",
+                extracted=extracted,
+                raw_text=raw_text,
+                file_name=f"{invoice_id}.pdf",
+                mime="application/pdf",
+                created_at=(extracted or {}).get("imported_at") or _now_iso(),
+            )
+
+    def list_all(self, workspace_id: str) -> list[InvoiceRecord]:
+        with _LOCK:
+            dirs = _ws_dirs(workspace_id)
+            meta = self._load_meta(workspace_id)
+            ids: set[str] = set(meta.keys())
+            if dirs["output"].exists():
+                for p in dirs["output"].glob("*.json"):
+                    ids.add(p.stem)
+            out: list[InvoiceRecord] = []
+            for iid in sorted(ids):
+                rec = self.get(workspace_id, iid)
+                if rec is not None:
+                    out.append(rec)
+            return out
+
+    def delete(self, workspace_id: str, invoice_id: str) -> bool:
+        with _LOCK:
+            dirs = _ws_dirs(workspace_id)
+            meta = self._load_meta(workspace_id)
+            existed = invoice_id in meta
+            meta.pop(invoice_id, None)
+            self._save_meta(workspace_id, meta)
+            for ext in (".json", ".txt"):
+                p = dirs["output"] / f"{invoice_id}{ext}"
+                if p.exists():
+                    p.unlink(missing_ok=True)
+                    existed = True
+            return existed
+
+    def count_and_bytes(self, workspace_id: str) -> tuple[int, int]:
+        with _LOCK:
+            recs = self.list_all(workspace_id)
+            dirs = _ws_dirs(workspace_id)
+            total_bytes = 0
+            for d in (dirs["samples"], dirs["output"]):
+                if d.exists():
+                    for p in d.iterdir():
+                        if p.is_file():
+                            total_bytes += p.stat().st_size
+            return len(recs), total_bytes
+
+    def data_version(self, workspace_id: str) -> str:
+        with _LOCK:
+            dirs = _ws_dirs(workspace_id)
+            snap = []
+            if dirs["output"].exists():
+                for p in sorted(dirs["output"].glob("*.json")):
+                    snap.append((p.name, p.stat().st_mtime_ns))
+            meta_p = self._meta_index_path(workspace_id)
+            if meta_p.exists():
+                snap.append((meta_p.name, meta_p.stat().st_mtime_ns))
+            return hashlib.sha1(repr(snap).encode("utf-8")).hexdigest()
+
+
+class FilesChunkRepo:
+    def _path(self, workspace_id: str) -> Path:
+        return _ws_dirs(workspace_id)["meta"] / "chunks.json"
+
+    def _load(self, workspace_id: str) -> list[dict[str, Any]]:
+        p = self._path(workspace_id)
+        if not p.exists():
+            return []
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    def _save(self, workspace_id: str, items: list[dict[str, Any]]) -> None:
+        p = self._path(workspace_id)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(items), encoding="utf-8")
+
+    def replace_invoice_chunks(
+        self,
+        workspace_id: str,
+        invoice_id: str,
+        chunks: list[tuple[int, str, list[float]]],
+        embed_model: str,
+    ) -> int:
+        with _LOCK:
+            items = [c for c in self._load(workspace_id) if c["invoice_id"] != invoice_id]
+            for ord_idx, text, vec in chunks:
+                items.append({
+                    "workspace_id": workspace_id,
+                    "invoice_id": invoice_id,
+                    "ord": ord_idx,
+                    "text": text,
+                    "embedding": vec,
+                    "embed_model": embed_model,
+                })
+            self._save(workspace_id, items)
+            return len(chunks)
+
+    def search(
+        self,
+        workspace_id: str,
+        query_embedding: list[float],
+        embed_model: str,
+        k: int = 10,
+    ) -> list[dict[str, Any]]:
+        with _LOCK:
+            items = [
+                c
+                for c in self._load(workspace_id)
+                if c.get("embed_model") == embed_model
+            ]
+            scored = []
+            for c in items:
+                sim = _cosine_sim(query_embedding, c["embedding"])
+                scored.append((sim, c))
+            scored.sort(key=lambda x: -x[0])
+            return [
+                {
+                    "invoice_id": c["invoice_id"],
+                    "ord": c["ord"],
+                    "text": c["text"],
+                    "score": round(sim, 4),
+                    "embed_model": c["embed_model"],
+                }
+                for sim, c in scored[:k]
+            ]
+
+    def delete_by_invoice(self, workspace_id: str, invoice_id: str) -> None:
+        with _LOCK:
+            items = [c for c in self._load(workspace_id) if c["invoice_id"] != invoice_id]
+            self._save(workspace_id, items)
+
+
+class FilesChatRepo:
+    def _path(self, workspace_id: str) -> Path:
+        return _ws_dirs(workspace_id)["meta"] / "chat_history.jsonl"
+
+    def append_message(self, workspace_id: str, msg: dict[str, Any]) -> dict[str, Any]:
+        with _LOCK:
+            p = self._path(workspace_id)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            entry = {
+                "id": msg.get("id") or str(uuid.uuid4()),
+                "role": msg.get("role", "user"),
+                "content": msg.get("content", ""),
+                "payload": msg.get("payload") or {},
+                "created_at": msg.get("created_at") or _now_iso(),
+            }
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            return entry
+
+    def list_messages(self, workspace_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        with _LOCK:
+            p = self._path(workspace_id)
+            if not p.exists():
+                return []
+            rows = [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+            return rows[-limit:]
+
+    def clear(self, workspace_id: str) -> None:
+        with _LOCK:
+            p = self._path(workspace_id)
+            if p.exists():
+                p.unlink(missing_ok=True)
+
+
+class FilesAuditRepo:
+    def append_event(
+        self,
+        workspace_id: str,
+        invoice_id: str,
+        event_type: str,
+        actor: str = "system",
+        payload: Optional[dict[str, Any]] = None,
+        ts: Optional[str] = None,
+        event_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        with _LOCK:
+            audit_dir = _ws_dirs(workspace_id)["audit"]
+            audit_dir.mkdir(parents=True, exist_ok=True)
+            target = audit_dir / f"{invoice_id}.jsonl"
+            event = {
+                "id": event_id or str(uuid.uuid4()),
+                "invoice_id": invoice_id,
+                "type": event_type,
+                "ts": ts or _now_iso(),
+                "actor": actor,
+                "payload": payload or {},
+            }
+            with open(target, "a", encoding="utf-8") as f:
+                f.write(json.dumps(event, ensure_ascii=False) + "\n")
+            return event
+
+    def get_events(self, workspace_id: str, invoice_id: str) -> list[dict[str, Any]]:
+        with _LOCK:
+            target = _ws_dirs(workspace_id)["audit"] / f"{invoice_id}.jsonl"
+            if not target.exists():
+                return []
+            events = [json.loads(l) for l in target.read_text(encoding="utf-8").splitlines() if l.strip()]
+            events.sort(key=lambda e: e.get("ts", ""))
+            return events
+
+
+class FilesJobRepo:
+    def _path(self) -> Path:
+        return ROOT_DIR / ".local_state" / "jobs.json"
+
+    def _load(self) -> list[dict[str, Any]]:
+        p = self._path()
+        if not p.exists():
+            return []
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    def _save(self, items: list[dict[str, Any]]) -> None:
+        p = self._path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(items, indent=2), encoding="utf-8")
+
+    def enqueue(self, workspace_id: str, invoice_id: str) -> JobRecord:
+        with _LOCK:
+            items = self._load()
+            for j in items:
+                if j["workspace_id"] == workspace_id and j["invoice_id"] == invoice_id and j["status"] in {"queued", "running"}:
+                    return JobRecord(**j)
+            rec = {
+                "id": str(uuid.uuid4()),
+                "workspace_id": workspace_id,
+                "invoice_id": invoice_id,
+                "status": "queued",
+                "attempts": 0,
+                "last_error": None,
+                "locked_at": None,
+                "created_at": _now_iso(),
+            }
+            items.append(rec)
+            self._save(items)
+            return JobRecord(**rec)
+
+    def claim_next(self) -> Optional[JobRecord]:
+        with _LOCK:
+            items = self._load()
+            for j in items:
+                if j["status"] == "queued":
+                    j["status"] = "running"
+                    j["locked_at"] = _now_iso()
+                    self._save(items)
+                    return JobRecord(**j)
+            return None
+
+    def mark_done(self, job_id: str, workspace_id: str) -> None:
+        with _LOCK:
+            items = self._load()
+            for j in items:
+                if j["id"] == job_id and j["workspace_id"] == workspace_id:
+                    j["status"] = "done"
+                    j["locked_at"] = None
+            self._save(items)
+
+    def mark_retry_or_failed(self, job_id: str, workspace_id: str, error: str, max_attempts: int = 3) -> JobRecord:
+        with _LOCK:
+            items = self._load()
+            for j in items:
+                if j["id"] == job_id and j["workspace_id"] == workspace_id:
+                    j["attempts"] = int(j.get("attempts", 0)) + 1
+                    j["last_error"] = error
+                    j["locked_at"] = None
+                    j["status"] = "failed" if j["attempts"] >= max_attempts else "queued"
+                    self._save(items)
+                    return JobRecord(**j)
+            raise KeyError(job_id)
+
+    def reset_stuck_running(self) -> int:
+        with _LOCK:
+            items = self._load()
+            cnt = 0
+            for j in items:
+                if j["status"] == "running":
+                    j["status"] = "queued"
+                    j["locked_at"] = None
+                    cnt += 1
+            if cnt:
+                self._save(items)
+            return cnt
+
+    def list_jobs(self, workspace_id: str) -> list[JobRecord]:
+        with _LOCK:
+            return [JobRecord(**j) for j in self._load() if j["workspace_id"] == workspace_id]
+
+    def get(self, workspace_id: str, job_id: str) -> Optional[JobRecord]:
+        with _LOCK:
+            for j in self._load():
+                if j["workspace_id"] == workspace_id and j["id"] == job_id:
+                    return JobRecord(**j)
+            return None
+
+    def retry_failed(self, workspace_id: str, job_id: str) -> Optional[JobRecord]:
+        with _LOCK:
+            items = self._load()
+            for j in items:
+                if j["workspace_id"] == workspace_id and j["id"] == job_id and j["status"] == "failed":
+                    j["status"] = "queued"
+                    j["attempts"] = 0
+                    j["last_error"] = None
+                    self._save(items)
+                    return JobRecord(**j)
+            return None
+
+
+class FilesUsageRepo:
+    def _path(self) -> Path:
+        return ROOT_DIR / ".local_state" / "usage.json"
+
+    def _load(self) -> dict[str, int]:
+        p = self._path()
+        if not p.exists():
+            return {}
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    def _save(self, data: dict[str, int]) -> None:
+        p = self._path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data), encoding="utf-8")
+
+    def increment(self, day: str, scope: str, key: str, delta: int = 1) -> int:
+        with _LOCK:
+            data = self._load()
+            k = f"{day}|{scope}|{key}"
+            data[k] = int(data.get(k, 0)) + delta
+            self._save(data)
+            return data[k]
+
+    def get_count(self, day: str, scope: str, key: str) -> int:
+        with _LOCK:
+            return int(self._load().get(f"{day}|{scope}|{key}", 0))
+
+    def global_db_bytes(self) -> int:
+        return 0
+
+
+class FilesBlobStore:
+    def put(self, workspace_id: str, invoice_id: str, data: bytes, file_name: str = "") -> None:
+        with _LOCK:
+            samp_dir = _ws_dirs(workspace_id)["samples"]
+            samp_dir.mkdir(parents=True, exist_ok=True)
+            ext = Path(file_name).suffix if file_name else ".bin"
+            (samp_dir / f"{invoice_id}{ext}").write_bytes(data)
+
+    def get(self, workspace_id: str, invoice_id: str) -> Optional[bytes]:
+        with _LOCK:
+            samp_dir = _ws_dirs(workspace_id)["samples"]
+            if not samp_dir.exists():
+                return None
+            for p in samp_dir.glob(f"{invoice_id}.*"):
+                if p.is_file():
+                    return p.read_bytes()
+            return None
+
+    def delete(self, workspace_id: str, invoice_id: str) -> None:
+        with _LOCK:
+            samp_dir = _ws_dirs(workspace_id)["samples"]
+            if samp_dir.exists():
+                for p in samp_dir.glob(f"{invoice_id}.*"):
+                    p.unlink(missing_ok=True)
+
+
+def build_files_repos() -> RepoBundle:
+    return RepoBundle(
+        workspaces=FilesWorkspaceRepo(),
+        invoices=FilesInvoiceRepo(),
+        chunks=FilesChunkRepo(),
+        chat=FilesChatRepo(),
+        audit=FilesAuditRepo(),
+        jobs=FilesJobRepo(),
+        usage=FilesUsageRepo(),
+        blobs=FilesBlobStore(),
+    )

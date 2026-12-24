@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import pymupdf as fitz
-from fastapi import FastAPI, File, HTTPException, Query, Response, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
@@ -30,8 +30,11 @@ from pydantic import BaseModel
 from api.explainers import humanize_confidence_warning, humanize_issue
 from audit_log import _get_audit_dir, append_event, get_events
 import chat as invoice_chat
+import jobs as invoice_jobs
 import rag as invoice_rag
 from review_policy import GATING_CONFIDENCE_FIELDS, compute_needs_review
+from storage import get_repos
+from workspace_auth import RETENTION_DAYS, clear_workspace_cookie, get_workspace
 from extract import ExtractionResult, Invoice, RateLimitError, extract_invoice
 from ingest import ingest_file, parse_eml_text
 from validate import validate_invoice, validate_invoice_detailed, compute_gst_check
@@ -80,14 +83,38 @@ def _rebuild_rag_index_safe() -> None:
         print(f"[RAG Warning] Failed to rebuild index: {e}")
 
 
+def _is_async_extraction() -> bool:
+    mode = (os.environ.get("EXTRACTION_MODE") or "").strip().lower()
+    if mode == "sync":
+        return False
+    if mode == "async":
+        return True
+    return (os.environ.get("STORAGE_BACKEND") or "files").strip().lower() == "postgres"
+
+
 @app.on_event("startup")
 def _ensure_rag_index_on_startup():
     try:
+        repos = get_repos()
+        repos.workspaces.delete_inactive_older_than(RETENTION_DAYS)
+        if _is_async_extraction():
+            invoice_jobs.worker_pool.start()
         invoice_rag.warm_embeddings()
-        if not invoice_rag.index_exists() and OUTPUT_DIR.exists() and any(OUTPUT_DIR.glob("*.json")):
-            _rebuild_rag_index_safe()
+        if (os.environ.get("STORAGE_BACKEND") or "files").strip().lower() == "files":
+            if not invoice_rag.index_exists() and OUTPUT_DIR.exists() and any(OUTPUT_DIR.glob("*.json")):
+                _rebuild_rag_index_safe()
     except Exception as e:
-        print(f"[RAG Warning] Startup index build skipped: {e}")
+        print(f"[Startup Warning] {e}")
+
+    def _retention_loop():
+        while True:
+            time.sleep(6 * 3600)
+            try:
+                get_repos().workspaces.delete_inactive_older_than(RETENTION_DAYS)
+            except Exception:
+                pass
+
+    threading.Thread(target=_retention_loop, name="workspace-retention", daemon=True).start()
 
 
 @app.get("/api/health")
@@ -100,11 +127,77 @@ class ChatRequest(BaseModel):
     history: Optional[list[dict[str, str]]] = None
 
 
+@app.delete("/api/workspace")
+def delete_my_workspace(response: Response, workspace_id: str = Depends(get_workspace)):
+    """Delete all data for the current workspace immediately and clear the workspace cookie."""
+    repos = get_repos()
+    repos.workspaces.delete_workspace(workspace_id)
+    clear_workspace_cookie(response)
+    return {"status": "deleted", "workspace_id": workspace_id}
+
+
+@app.get("/api/chat/history")
+def get_chat_history(workspace_id: str = Depends(get_workspace)):
+    """Return persistent chat history for the current workspace."""
+    return {"messages": get_repos().chat.list_messages(workspace_id)}
+
+
+@app.delete("/api/chat/history")
+def clear_chat_history(workspace_id: str = Depends(get_workspace)):
+    """Clear chat history for the current workspace."""
+    get_repos().chat.clear(workspace_id)
+    return {"status": "cleared"}
+
+
+@app.get("/api/jobs")
+def list_workspace_jobs(workspace_id: str = Depends(get_workspace)):
+    """List extraction jobs for the current workspace (for UI polling)."""
+    jobs = get_repos().jobs.list_jobs(workspace_id)
+    return [
+        {
+            "id": j.id,
+            "invoice_id": j.invoice_id,
+            "status": j.status,
+            "attempts": j.attempts,
+            "last_error": j.last_error,
+        }
+        for j in jobs
+    ]
+
+
+@app.post("/api/jobs/{job_id}/retry")
+def retry_workspace_job(job_id: str, workspace_id: str = Depends(get_workspace)):
+    """Re-queue a failed extraction job."""
+    repos = get_repos()
+    job = repos.jobs.retry_failed(workspace_id, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Failed job not found")
+    repos.invoices.set_status(workspace_id, job.invoice_id, "queued", None)
+    return {"id": job.id, "invoice_id": job.invoice_id, "status": job.status}
+
+
 @app.post("/api/chat")
-def chat_with_invoices(body: ChatRequest):
+def chat_with_invoices(body: ChatRequest, workspace_id: str = Depends(get_workspace)):
     """Answer AP analysis questions using deterministic analytics tools and RAG retrieval."""
+    repos = get_repos()
+    day = invoice_jobs.today_utc_str()
+    if repos.usage.get_count(day, f"ws:{workspace_id}", "chat") >= invoice_jobs.WORKSPACE_DAILY_CHAT_LIMIT:
+        return {
+            "kind": "error",
+            "error_code": "rate_limited",
+            "answer": "I've reached today's question limit for this workspace. Please try again tomorrow.",
+            "tool_calls": [],
+            "sources": [],
+            "rows": [],
+            "complete": False,
+        }
     try:
-        return invoice_chat.ask_invoices(body.message, history=body.history)
+        res = invoice_chat.ask_invoices(body.message, history=body.history)
+        repos.usage.increment(day, f"ws:{workspace_id}", "chat", 1)
+        if res.get("kind") in {"answer", "greeting", "off_topic", "no_results"}:
+            repos.chat.append_message(workspace_id, {"role": "user", "content": body.message})
+            repos.chat.append_message(workspace_id, {"role": "assistant", "content": res.get("answer", ""), "payload": res})
+        return res
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception:
@@ -120,7 +213,7 @@ def chat_with_invoices(body: ChatRequest):
 
 
 @app.post("/api/chat/stream")
-def chat_with_invoices_stream(body: ChatRequest):
+def chat_with_invoices_stream(body: ChatRequest, workspace_id: str = Depends(get_workspace)):
     """Stream Arc's response over SSE: status -> data (rows/report) -> delta -> final."""
     import queue as _queue
 
@@ -499,13 +592,56 @@ def _release_upload_slot(target_stem: str, doc_num: int) -> None:
 
 
 @app.post("/api/invoices/upload")
-def upload_invoice(file: UploadFile = File(...)):
+def upload_invoice(
+    file: UploadFile = File(...),
+    workspace_id: str = Depends(get_workspace),
+):
     """
-    Accepts an uploaded invoice file (.pdf, .png, .jpg, .jpeg, .webp, .eml),
-    saves to samples/, runs ingestion & Gemini LLM extraction (bounded by semaphore),
-    applies atomic deterministic validation & duplicate detection, persists the
-    output record, and returns the freshly audited invoice data.
+    Accepts an uploaded invoice file (.pdf, .png, .jpg, .jpeg, .webp, .eml).
+    In async/postgres mode: validates limits, checks content_hash idempotency, stores blob,
+    creates queued invoice row, enqueues durable job, and returns HTTP 202.
+    In sync/files mode: runs synchronous extraction and returns the audited invoice.
     """
+    if _is_async_extraction():
+        orig_name = Path(file.filename or "upload.pdf").name
+        ext = Path(orig_name).suffix.lower()
+        if ext not in {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".eml"}:
+            raise HTTPException(status_code=400, detail=f"Unsupported file type '{ext}'.")
+        raw_bytes = file.file.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+        limit_err = invoice_jobs.check_upload_limits(workspace_id, len(raw_bytes), orig_name, raw_bytes)
+        if limit_err:
+            raise HTTPException(status_code=413, detail=limit_err)
+
+        repos = get_repos()
+        c_hash = invoice_jobs.sha256_bytes(raw_bytes)
+        existing = repos.invoices.find_by_content_hash(workspace_id, c_hash)
+        if existing is not None:
+            return {
+                "id": existing.id,
+                "document_id": existing.document_id,
+                "status": existing.status,
+                "duplicate_of_hash": True,
+            }
+
+        doc_seq = repos.invoices.allocate_doc_seq(workspace_id)
+        inv_id = f"inv_{doc_seq}_{c_hash[:8]}"
+        mime = file.content_type or "application/pdf"
+        rec = repos.invoices.create_queued(workspace_id, inv_id, doc_seq, c_hash, orig_name, mime)
+        repos.blobs.put(workspace_id, inv_id, raw_bytes, file_name=orig_name)
+        job = repos.jobs.enqueue(workspace_id, inv_id)
+        return JSONResponse(
+            status_code=202,
+            content={
+                "id": rec.id,
+                "document_id": rec.document_id,
+                "status": "queued",
+                "job_id": job.id,
+            },
+        )
+
     target_stem: Optional[str] = None
     target_sample_path: Optional[Path] = None
     doc_num: Optional[int] = None

@@ -4,10 +4,14 @@ import {
   fetchMetrics,
   fetchInvoices,
   fetchInvoiceDetail,
+  fetchJobs,
+  retryJob,
+  deleteWorkspace,
   saveInvoiceCorrection,
   rejectInvoice,
   restoreInvoice,
   deleteInvoice,
+  type WorkspaceJobItem,
 } from './api/client';
 import { useBulkUpload } from './hooks/useBulkUpload';
 import { TopNav } from './components/TopNav';
@@ -59,6 +63,7 @@ export function App() {
   );
   const [draggingSide, setDraggingSide] = useState<'left' | 'right' | null>(null);
   const [askUnread, setAskUnread] = useState(false);
+  const [jobs, setJobs] = useState<WorkspaceJobItem[]>([]);
   const appMainRef = useRef<HTMLDivElement>(null);
   const detailBodyRef = useRef<HTMLDivElement>(null);
   const dragRafRef = useRef<number | null>(null);
@@ -104,6 +109,54 @@ export function App() {
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    let active = true;
+    const poll = async () => {
+      try {
+        const list = await fetchJobs();
+        if (!active) return;
+        setJobs(list);
+        if (list.some((j) => j.status === 'done')) {
+          void loadData();
+        }
+      } catch {
+        // ignore polling error
+      }
+    };
+    const hasPending = jobs.some((j) => j.status === 'queued' || j.status === 'running');
+    if (!hasPending) return;
+    const t = setInterval(poll, 2000);
+    return () => {
+      active = false;
+      clearInterval(t);
+    };
+  }, [jobs, loadData]);
+
+  const handleRetryJob = useCallback(async (jobId: string) => {
+    try {
+      await retryJob(jobId);
+      const list = await fetchJobs();
+      setJobs(list);
+      showToast('Job re-queued');
+    } catch {
+      showToast('Failed to retry job');
+    }
+  }, []);
+
+  const handleDeleteWorkspace = useCallback(async () => {
+    if (!window.confirm('Delete all invoices, audit logs, and chat history in this workspace?')) return;
+    try {
+      await deleteWorkspace();
+      setInvoices([]);
+      setSelectedId(null);
+      setCurrentInvoice(null);
+      setJobs([]);
+      showToast('Workspace data deleted');
+    } catch {
+      showToast('Failed to delete workspace');
+    }
+  }, []);
 
   // Load detail whenever selectedId changes
   useEffect(() => {
@@ -608,6 +661,9 @@ export function App() {
             setRightTab((prev) => toggleAskTab(prev));
           }
         }}
+        onDeleteWorkspace={() => {
+          void handleDeleteWorkspace();
+        }}
         showToast={showToast}
       />
 
@@ -656,6 +712,10 @@ export function App() {
               onTargetDocHandled={() => setTargetDocToShow(null)}
               isCollapsed={panelLayout.leftCollapsed}
               onToggleCollapse={toggleLeftCollapsed}
+              jobs={jobs}
+              onRetryJob={(jid) => {
+                void handleRetryJob(jid);
+              }}
             />
             <div
               role="separator"

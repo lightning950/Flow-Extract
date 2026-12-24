@@ -1,0 +1,689 @@
+"""
+Postgres + pgvector implementation of FlowExtract storage ports ('postgres' backend).
+Enforces tenant isolation at both application (workspace_id) and DB RLS (SET LOCAL app.workspace_id) layers.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import hashlib
+import json
+from typing import Any, Optional
+import uuid
+
+from migrations.runner import apply_migrations
+from storage.ports import (
+    InvoiceRecord,
+    JobRecord,
+    RepoBundle,
+    WorkspaceRecord,
+)
+
+
+def _format_vector(vec: list[float]) -> str:
+    return "[" + ",".join(f"{float(x):.8f}" for x in vec) + "]"
+
+
+class PostgresPoolManager:
+    def __init__(self, dsn: str) -> None:
+        import psycopg
+        from psycopg_pool import ConnectionPool
+
+        self.dsn = dsn
+        self.pool = ConnectionPool(conninfo=dsn, min_size=1, max_size=8, open=True)
+        with self.pool.connection() as conn:
+            apply_migrations(conn)
+
+    @contextmanager
+    def tenant_tx(self, workspace_id: str):
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT set_config('app.workspace_id', %s, true)", (workspace_id,))
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+    @contextmanager
+    def worker_tx(self):
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT set_config('app.system_role', 'worker', true)")
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+    def close(self) -> None:
+        self.pool.close()
+
+
+class PostgresWorkspaceRepo:
+    def __init__(self, pm: PostgresPoolManager) -> None:
+        self.pm = pm
+
+    def get_or_create(self, workspace_id: str) -> WorkspaceRecord:
+        with self.pm.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO workspaces (id) VALUES (%s)
+                    ON CONFLICT (id) DO NOTHING
+                    """,
+                    (workspace_id,),
+                )
+                cur.execute(
+                    "SELECT id, created_at::text, last_active_at::text FROM workspaces WHERE id = %s",
+                    (workspace_id,),
+                )
+                row = cur.fetchone()
+            conn.commit()
+            return WorkspaceRecord(id=row[0], created_at=row[1], last_active_at=row[2])
+
+    def get(self, workspace_id: str) -> Optional[WorkspaceRecord]:
+        with self.pm.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id, created_at::text, last_active_at::text FROM workspaces WHERE id = %s",
+                    (workspace_id,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return None
+                return WorkspaceRecord(id=row[0], created_at=row[1], last_active_at=row[2])
+
+    def touch_last_active(self, workspace_id: str, min_interval_seconds: int = 600) -> bool:
+        with self.pm.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE workspaces
+                    SET last_active_at = NOW()
+                    WHERE id = %s
+                      AND last_active_at < NOW() - (%s || ' seconds')::interval
+                    """,
+                    (workspace_id, int(min_interval_seconds)),
+                )
+                updated = cur.rowcount > 0
+            conn.commit()
+            return updated
+
+    def delete_workspace(self, workspace_id: str) -> bool:
+        with self.pm.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM workspaces WHERE id = %s", (workspace_id,))
+                deleted = cur.rowcount > 0
+            conn.commit()
+            return deleted
+
+    def delete_inactive_older_than(self, days: int = 7) -> int:
+        with self.pm.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM workspaces WHERE last_active_at < NOW() - (%s || ' days')::interval",
+                    (int(days),),
+                )
+                cnt = cur.rowcount
+            conn.commit()
+            return cnt
+
+
+class PostgresInvoiceRepo:
+    def __init__(self, pm: PostgresPoolManager) -> None:
+        self.pm = pm
+
+    def allocate_doc_seq(self, workspace_id: str) -> int:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO doc_counters (workspace_id, next_seq) VALUES (%s, 2)
+                    ON CONFLICT (workspace_id) DO UPDATE
+                    SET next_seq = doc_counters.next_seq + 1
+                    RETURNING next_seq - 1
+                    """,
+                    (workspace_id,),
+                )
+                return int(cur.fetchone()[0])
+
+    def _row_to_record(self, row: tuple[Any, ...]) -> InvoiceRecord:
+        doc_seq = int(row[2])
+        return InvoiceRecord(
+            id=row[0],
+            workspace_id=row[1],
+            doc_seq=doc_seq,
+            document_id=f"DOC-{doc_seq:04d}",
+            content_hash=row[3],
+            status=row[4],
+            extracted=row[5],
+            raw_text=row[6] or "",
+            file_name=row[7],
+            mime=row[8],
+            last_error=row[9],
+            created_at=str(row[10]),
+        )
+
+    def find_by_content_hash(self, workspace_id: str, content_hash: str) -> Optional[InvoiceRecord]:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, workspace_id, doc_seq, content_hash, status, extracted,
+                           raw_text, file_name, mime, last_error, created_at::text
+                    FROM invoices
+                    WHERE workspace_id = %s AND content_hash = %s
+                    """,
+                    (workspace_id, content_hash),
+                )
+                row = cur.fetchone()
+                return self._row_to_record(row) if row else None
+
+    def create_queued(
+        self,
+        workspace_id: str,
+        invoice_id: str,
+        doc_seq: int,
+        content_hash: str,
+        file_name: str,
+        mime: str,
+    ) -> InvoiceRecord:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO invoices (id, workspace_id, doc_seq, content_hash, status, file_name, mime)
+                    VALUES (%s, %s, %s, %s, 'queued', %s, %s)
+                    RETURNING id, workspace_id, doc_seq, content_hash, status, extracted,
+                              raw_text, file_name, mime, last_error, created_at::text
+                    """,
+                    (invoice_id, workspace_id, doc_seq, content_hash, file_name, mime),
+                )
+                return self._row_to_record(cur.fetchone())
+
+    def save_extracted(
+        self,
+        workspace_id: str,
+        invoice_id: str,
+        extracted: dict[str, Any],
+        raw_text: str = "",
+        status: str = "ready",
+        last_error: Optional[str] = None,
+    ) -> Optional[InvoiceRecord]:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE invoices
+                    SET extracted = %s::jsonb, raw_text = %s, status = %s, last_error = %s
+                    WHERE workspace_id = %s AND id = %s
+                    RETURNING id, workspace_id, doc_seq, content_hash, status, extracted,
+                              raw_text, file_name, mime, last_error, created_at::text
+                    """,
+                    (json.dumps(extracted), raw_text, status, last_error, workspace_id, invoice_id),
+                )
+                row = cur.fetchone()
+                return self._row_to_record(row) if row else None
+
+    def set_status(
+        self,
+        workspace_id: str,
+        invoice_id: str,
+        status: str,
+        last_error: Optional[str] = None,
+    ) -> None:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE invoices SET status = %s, last_error = %s WHERE workspace_id = %s AND id = %s",
+                    (status, last_error, workspace_id, invoice_id),
+                )
+
+    def get(self, workspace_id: str, invoice_id: str) -> Optional[InvoiceRecord]:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, workspace_id, doc_seq, content_hash, status, extracted,
+                           raw_text, file_name, mime, last_error, created_at::text
+                    FROM invoices
+                    WHERE workspace_id = %s AND id = %s
+                    """,
+                    (workspace_id, invoice_id),
+                )
+                row = cur.fetchone()
+                return self._row_to_record(row) if row else None
+
+    def list_all(self, workspace_id: str) -> list[InvoiceRecord]:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, workspace_id, doc_seq, content_hash, status, extracted,
+                           raw_text, file_name, mime, last_error, created_at::text
+                    FROM invoices
+                    WHERE workspace_id = %s
+                    ORDER BY doc_seq ASC
+                    """,
+                    (workspace_id,),
+                )
+                return [self._row_to_record(r) for r in cur.fetchall()]
+
+    def delete(self, workspace_id: str, invoice_id: str) -> bool:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM invoices WHERE workspace_id = %s AND id = %s",
+                    (workspace_id, invoice_id),
+                )
+                return cur.rowcount > 0
+
+    def count_and_bytes(self, workspace_id: str) -> tuple[int, int]:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM invoices WHERE workspace_id = %s", (workspace_id,))
+                cnt = int(cur.fetchone()[0])
+                cur.execute(
+                    "SELECT COALESCE(SUM(octet_length(bytes)), 0) FROM blobs WHERE workspace_id = %s",
+                    (workspace_id,),
+                )
+                b = int(cur.fetchone()[0])
+                return cnt, b
+
+    def data_version(self, workspace_id: str) -> str:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT COUNT(*), COALESCE(MAX(doc_seq), 0), COALESCE(MAX(created_at)::text, '')
+                    FROM invoices WHERE workspace_id = %s
+                    """,
+                    (workspace_id,),
+                )
+                row = cur.fetchone()
+                return hashlib.sha1(repr(row).encode("utf-8")).hexdigest()
+
+
+class PostgresChunkRepo:
+    def __init__(self, pm: PostgresPoolManager) -> None:
+        self.pm = pm
+
+    def replace_invoice_chunks(
+        self,
+        workspace_id: str,
+        invoice_id: str,
+        chunks: list[tuple[int, str, list[float]]],
+        embed_model: str,
+    ) -> int:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM chunks WHERE workspace_id = %s AND invoice_id = %s",
+                    (workspace_id, invoice_id),
+                )
+                for ord_idx, text, vec in chunks:
+                    cur.execute(
+                        """
+                        INSERT INTO chunks (workspace_id, invoice_id, ord, text, embedding, embed_model)
+                        VALUES (%s, %s, %s, %s, %s::vector, %s)
+                        """,
+                        (workspace_id, invoice_id, ord_idx, text, _format_vector(vec), embed_model),
+                    )
+            return len(chunks)
+
+    def search(
+        self,
+        workspace_id: str,
+        query_embedding: list[float],
+        embed_model: str,
+        k: int = 10,
+    ) -> list[dict[str, Any]]:
+        vec_lit = _format_vector(query_embedding)
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT invoice_id, ord, text, 1 - (embedding <=> %s::vector) AS score, embed_model
+                    FROM chunks
+                    WHERE workspace_id = %s AND embed_model = %s
+                    ORDER BY embedding <=> %s::vector ASC
+                    LIMIT %s
+                    """,
+                    (vec_lit, workspace_id, embed_model, vec_lit, int(k)),
+                )
+                return [
+                    {
+                        "invoice_id": r[0],
+                        "ord": int(r[1]),
+                        "text": r[2],
+                        "score": round(float(r[3]), 4),
+                        "embed_model": r[4],
+                    }
+                    for r in cur.fetchall()
+                ]
+
+    def delete_by_invoice(self, workspace_id: str, invoice_id: str) -> None:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM chunks WHERE workspace_id = %s AND invoice_id = %s",
+                    (workspace_id, invoice_id),
+                )
+
+
+class PostgresChatRepo:
+    def __init__(self, pm: PostgresPoolManager) -> None:
+        self.pm = pm
+
+    def append_message(self, workspace_id: str, msg: dict[str, Any]) -> dict[str, Any]:
+        mid = msg.get("id") or str(uuid.uuid4())
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO chat_messages (id, workspace_id, role, content, payload)
+                    VALUES (%s, %s, %s, %s, %s::jsonb)
+                    RETURNING created_at::text
+                    """,
+                    (mid, workspace_id, msg.get("role", "user"), msg.get("content", ""), json.dumps(msg.get("payload") or {})),
+                )
+                created_at = cur.fetchone()[0]
+            return {
+                "id": mid,
+                "role": msg.get("role", "user"),
+                "content": msg.get("content", ""),
+                "payload": msg.get("payload") or {},
+                "created_at": created_at,
+            }
+
+    def list_messages(self, workspace_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, role, content, payload, created_at::text
+                    FROM chat_messages
+                    WHERE workspace_id = %s
+                    ORDER BY created_at ASC
+                    LIMIT %s
+                    """,
+                    (workspace_id, int(limit)),
+                )
+                return [
+                    {"id": r[0], "role": r[1], "content": r[2], "payload": r[3] or {}, "created_at": r[4]}
+                    for r in cur.fetchall()
+                ]
+
+    def clear(self, workspace_id: str) -> None:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM chat_messages WHERE workspace_id = %s", (workspace_id,))
+
+
+class PostgresAuditRepo:
+    def __init__(self, pm: PostgresPoolManager) -> None:
+        self.pm = pm
+
+    def append_event(
+        self,
+        workspace_id: str,
+        invoice_id: str,
+        event_type: str,
+        actor: str = "system",
+        payload: Optional[dict[str, Any]] = None,
+        ts: Optional[str] = None,
+        event_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        eid = event_id or str(uuid.uuid4())
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO audit_events (id, workspace_id, invoice_id, type, ts, actor, payload)
+                    VALUES (%s, %s, %s, %s, COALESCE(%s::timestamptz, NOW()), %s, %s::jsonb)
+                    RETURNING ts::text
+                    """,
+                    (eid, workspace_id, invoice_id, event_type, ts, actor, json.dumps(payload or {})),
+                )
+                actual_ts = cur.fetchone()[0]
+            return {
+                "id": eid,
+                "invoice_id": invoice_id,
+                "type": event_type,
+                "ts": actual_ts,
+                "actor": actor,
+                "payload": payload or {},
+            }
+
+    def get_events(self, workspace_id: str, invoice_id: str) -> list[dict[str, Any]]:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, invoice_id, type, ts::text, actor, payload
+                    FROM audit_events
+                    WHERE workspace_id = %s AND invoice_id = %s
+                    ORDER BY ts ASC
+                    """,
+                    (workspace_id, invoice_id),
+                )
+                return [
+                    {"id": r[0], "invoice_id": r[1], "type": r[2], "ts": r[3], "actor": r[4], "payload": r[5] or {}}
+                    for r in cur.fetchall()
+                ]
+
+
+class PostgresJobRepo:
+    def __init__(self, pm: PostgresPoolManager) -> None:
+        self.pm = pm
+
+    def _row(self, r: tuple[Any, ...]) -> JobRecord:
+        return JobRecord(
+            id=r[0],
+            workspace_id=r[1],
+            invoice_id=r[2],
+            status=r[3],
+            attempts=int(r[4]),
+            last_error=r[5],
+            locked_at=str(r[6]) if r[6] else None,
+            created_at=str(r[7]),
+        )
+
+    def enqueue(self, workspace_id: str, invoice_id: str) -> JobRecord:
+        jid = str(uuid.uuid4())
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO jobs (id, workspace_id, invoice_id, status)
+                    VALUES (%s, %s, %s, 'queued')
+                    RETURNING id, workspace_id, invoice_id, status, attempts, last_error, locked_at, created_at
+                    """,
+                    (jid, workspace_id, invoice_id),
+                )
+                return self._row(cur.fetchone())
+
+    def claim_next(self) -> Optional[JobRecord]:
+        with self.pm.worker_tx() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    WITH next_job AS (
+                        SELECT id FROM jobs
+                        WHERE status = 'queued'
+                        ORDER BY created_at ASC
+                        FOR UPDATE SKIP LOCKED
+                        LIMIT 1
+                    )
+                    UPDATE jobs
+                    SET status = 'running', locked_at = NOW()
+                    FROM next_job
+                    WHERE jobs.id = next_job.id
+                    RETURNING jobs.id, jobs.workspace_id, jobs.invoice_id, jobs.status,
+                              jobs.attempts, jobs.last_error, jobs.locked_at, jobs.created_at
+                    """
+                )
+                row = cur.fetchone()
+                return self._row(row) if row else None
+
+    def mark_done(self, job_id: str, workspace_id: str) -> None:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE jobs SET status = 'done', locked_at = NULL WHERE id = %s AND workspace_id = %s",
+                    (job_id, workspace_id),
+                )
+
+    def mark_retry_or_failed(self, job_id: str, workspace_id: str, error: str, max_attempts: int = 3) -> JobRecord:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE jobs
+                    SET attempts = attempts + 1,
+                        last_error = %s,
+                        locked_at = NULL,
+                        status = CASE WHEN attempts + 1 >= %s THEN 'failed' ELSE 'queued' END
+                    WHERE id = %s AND workspace_id = %s
+                    RETURNING id, workspace_id, invoice_id, status, attempts, last_error, locked_at, created_at
+                    """,
+                    (error, int(max_attempts), job_id, workspace_id),
+                )
+                return self._row(cur.fetchone())
+
+    def reset_stuck_running(self) -> int:
+        with self.pm.worker_tx() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE jobs SET status = 'queued', locked_at = NULL WHERE status = 'running'")
+                return cur.rowcount
+
+    def list_jobs(self, workspace_id: str) -> list[JobRecord]:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, workspace_id, invoice_id, status, attempts, last_error, locked_at, created_at
+                    FROM jobs WHERE workspace_id = %s ORDER BY created_at ASC
+                    """,
+                    (workspace_id,),
+                )
+                return [self._row(r) for r in cur.fetchall()]
+
+    def get(self, workspace_id: str, job_id: str) -> Optional[JobRecord]:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, workspace_id, invoice_id, status, attempts, last_error, locked_at, created_at
+                    FROM jobs WHERE workspace_id = %s AND id = %s
+                    """,
+                    (workspace_id, job_id),
+                )
+                row = cur.fetchone()
+                return self._row(row) if row else None
+
+    def retry_failed(self, workspace_id: str, job_id: str) -> Optional[JobRecord]:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'queued', attempts = 0, last_error = NULL
+                    WHERE workspace_id = %s AND id = %s AND status = 'failed'
+                    RETURNING id, workspace_id, invoice_id, status, attempts, last_error, locked_at, created_at
+                    """,
+                    (workspace_id, job_id),
+                )
+                row = cur.fetchone()
+                return self._row(row) if row else None
+
+
+class PostgresUsageRepo:
+    def __init__(self, pm: PostgresPoolManager) -> None:
+        self.pm = pm
+
+    def increment(self, day: str, scope: str, key: str, delta: int = 1) -> int:
+        with self.pm.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO usage_counters (day, scope, key, count)
+                    VALUES (%s::date, %s, %s, %s)
+                    ON CONFLICT (day, scope, key) DO UPDATE
+                    SET count = usage_counters.count + EXCLUDED.count
+                    RETURNING count
+                    """,
+                    (day, scope, key, int(delta)),
+                )
+                val = int(cur.fetchone()[0])
+            conn.commit()
+            return val
+
+    def get_count(self, day: str, scope: str, key: str) -> int:
+        with self.pm.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT count FROM usage_counters WHERE day = %s::date AND scope = %s AND key = %s",
+                    (day, scope, key),
+                )
+                row = cur.fetchone()
+                return int(row[0]) if row else 0
+
+    def global_db_bytes(self) -> int:
+        with self.pm.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_database_size(current_database())")
+                return int(cur.fetchone()[0])
+
+
+class PostgresBlobStore:
+    def __init__(self, pm: PostgresPoolManager) -> None:
+        self.pm = pm
+
+    def put(self, workspace_id: str, invoice_id: str, data: bytes, file_name: str = "") -> None:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO blobs (workspace_id, invoice_id, bytes)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (workspace_id, invoice_id) DO UPDATE SET bytes = EXCLUDED.bytes
+                    """,
+                    (workspace_id, invoice_id, data),
+                )
+
+    def get(self, workspace_id: str, invoice_id: str) -> Optional[bytes]:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT bytes FROM blobs WHERE workspace_id = %s AND invoice_id = %s",
+                    (workspace_id, invoice_id),
+                )
+                row = cur.fetchone()
+                return bytes(row[0]) if row else None
+
+    def delete(self, workspace_id: str, invoice_id: str) -> None:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM blobs WHERE workspace_id = %s AND invoice_id = %s",
+                    (workspace_id, invoice_id),
+                )
+
+
+def build_postgres_repos(dsn: str) -> tuple[RepoBundle, PostgresPoolManager]:
+    pm = PostgresPoolManager(dsn)
+    bundle = RepoBundle(
+        workspaces=PostgresWorkspaceRepo(pm),
+        invoices=PostgresInvoiceRepo(pm),
+        chunks=PostgresChunkRepo(pm),
+        chat=PostgresChatRepo(pm),
+        audit=PostgresAuditRepo(pm),
+        jobs=PostgresJobRepo(pm),
+        usage=PostgresUsageRepo(pm),
+        blobs=PostgresBlobStore(pm),
+    )
+    return bundle, pm

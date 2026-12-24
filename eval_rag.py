@@ -269,11 +269,64 @@ def run_sorted_list_eval() -> None:
         print(f"  [FAIL] Sorted list ERROR: {e}")
 
 
+def run_embedder_comparison() -> None:
+    """
+    Compare LocalMiniLM (384d) and GeminiEmbedder (gemini-embedding-001, 768d)
+    over the 16 retrieval queries using exact cosine similarity on split chunks.
+    """
+    import math
+    from embedder import get_embedder
+    from ui_logic import filter_valid_results
+
+    def _cos(a: list[float], b: list[float]) -> float:
+        dot = sum(x * y for x, y in zip(a, b))
+        na = math.sqrt(sum(x * x for x in a))
+        nb = math.sqrt(sum(y * y for y in b))
+        return dot / (na * nb) if na and nb else -1.0
+
+    valid = filter_valid_results(load_results())
+    doc_chunks: list[tuple[str, str]] = []
+    for sp, jp, res in valid:
+        did = getattr(res, "document_id", None) or f"DOC-{jp.stem}"
+        raw = rag.get_cached_raw_text(sp, jp, res)
+        for piece in rag.split_text_chunks(raw):
+            doc_chunks.append((did, piece))
+
+    print(f"\n=== Embedder Comparison ({len(doc_chunks)} chunks across {len(valid)} invoices) ===")
+    for kind in ("local", "gemini"):
+        emb = get_embedder(kind)
+        chunk_vecs = emb.embed_documents([c[1] for c in doc_chunks])
+        hit1 = 0
+        hit3 = 0
+        for query, expected in RETRIEVAL_EVAL_SET:
+            qv = emb.embed_query(query)
+            scored = sorted(
+                ((_cos(qv, cv), did) for (did, _), cv in zip(doc_chunks, chunk_vecs)),
+                key=lambda x: -x[0],
+            )
+            seen: list[str] = []
+            for _, did in scored:
+                if did not in seen:
+                    seen.append(did)
+                if len(seen) >= 3:
+                    break
+            if seen and seen[0] == expected:
+                hit1 += 1
+            if expected in seen[:3]:
+                hit3 += 1
+        total = len(RETRIEVAL_EVAL_SET)
+        print(f"  {emb.model_name} ({emb.dimensions}d): hit@1={hit1}/{total} ({hit1/total*100:.1f}%) | hit@3={hit3}/{total} ({hit3/total*100:.1f}%)")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Evaluate RAG retrieval and analytics tool routing.")
     parser.add_argument("--skip-chat", action="store_true", help="Skip live Gemini tool-routing checks.")
+    parser.add_argument("--embedder", choices=["local", "gemini", "both"], default="local", help="Run embedder retrieval comparison.")
     args = parser.parse_args()
-    run_retrieval_eval()
+    if args.embedder in ("gemini", "both"):
+        run_embedder_comparison()
+    if args.embedder == "local":
+        run_retrieval_eval()
     if not args.skip_chat:
         run_routing_eval()
         run_exhaustive_eval()

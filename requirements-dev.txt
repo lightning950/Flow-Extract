@@ -1,0 +1,8 @@
+-r requirements-prod.txt
+streamlit
+fpdf2
+langchain-chroma
+langchain-huggingface
+langchain-core
+chromadb
+sentence-transformers

@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import type { InvoiceSummaryItem, FilterState, InvoiceDetailResponse } from '../types';
 import type { BulkUploadState } from '../utils/uploadQueue';
+import type { WorkspaceJobItem } from '../api/client';
 import { DEFAULT_FILTER_STATE } from '../types';
 import { formatMoney, parseInvoiceTimestamp, formatDisplayDate, getMonthGroupHeader } from '../utils/format';
 import { FilterPopover } from './FilterPopover';
@@ -72,6 +73,8 @@ interface QueueProps {
   onTargetDocHandled?: () => void;
   isCollapsed?: boolean;
   onToggleCollapse?: () => void;
+  jobs?: WorkspaceJobItem[];
+  onRetryJob?: (jobId: string) => void;
 }
 
 export const Queue: React.FC<QueueProps> = ({
@@ -89,6 +92,8 @@ export const Queue: React.FC<QueueProps> = ({
   onTargetDocHandled,
   isCollapsed = false,
   onToggleCollapse,
+  jobs = [],
+  onRetryJob,
 }) => {
   const [search, setSearch] = useState('');
   const [isSearchFocused, setIsSearchFocused] = useState(false);
@@ -663,6 +668,45 @@ export const Queue: React.FC<QueueProps> = ({
         role="listbox"
         aria-label="Document list"
       >
+        {/* Durable Server Jobs (queued/running/failed) */}
+        {jobs
+          .filter((j) => j.status === 'queued' || j.status === 'running')
+          .map((j) => (
+            <li key={`job-${j.id}`} className="row row-uploading" aria-disabled="true">
+              <span className="row-dot pulsing" aria-hidden="true" />
+              <span className="row-vendor" title={j.invoice_id}>
+                {j.invoice_id}
+              </span>
+              <span className="row-amt">Auditing...</span>
+              <span className="row-ref">{j.status === 'running' ? 'Processing' : 'Queued'}</span>
+              <span className="row-date">Just now</span>
+            </li>
+          ))}
+
+        {jobs
+          .filter((j) => j.status === 'failed')
+          .map((j) => (
+            <li key={`job-fail-${j.id}`} className="row row-upload-failed">
+              <span className="row-dot err" aria-hidden="true" />
+              <span className="row-vendor" title={j.invoice_id}>
+                {j.invoice_id}
+              </span>
+              <span className="row-amt" style={{ color: 'var(--err-fg)' }}>Failed</span>
+              <span className="row-ref" title={j.last_error || undefined}>
+                {j.last_error || 'Extraction failed'}
+              </span>
+              {onRetryJob && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => onRetryJob(j.id)}
+                >
+                  Retry
+                </button>
+              )}
+            </li>
+          ))}
+
         {/* Pinned Processing Strip (max 2 active rows + N waiting + failed rows) */}
         {bulkState.activeFiles.slice(0, 2).map((item) => (
           <li key={item.id} className="row row-uploading" aria-disabled="true">

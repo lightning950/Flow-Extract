@@ -1,0 +1,16 @@
+pdfplumber
+pymupdf
+pydantic
+pillow
+google-genai
+python-dotenv
+python-dateutil
+fastapi
+uvicorn
+python-multipart
+pandas
+openpyxl
+langchain-text-splitters
+psycopg[binary]
+psycopg-pool
+pgvector

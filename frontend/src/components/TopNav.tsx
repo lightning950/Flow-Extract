@@ -18,6 +18,7 @@ interface TopNavProps {
   onRetryFailed: () => void;
   onResetUpload: () => void;
   onOpenChat: () => void;
+  onDeleteWorkspace?: () => void;
   showToast: (msg: string) => void;
 }
 
@@ -34,6 +35,7 @@ export const TopNav: React.FC<TopNavProps> = ({
   onRetryFailed,
   onResetUpload,
   onOpenChat,
+  onDeleteWorkspace,
   showToast,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -466,6 +468,17 @@ export const TopNav: React.FC<TopNavProps> = ({
         />
 
         <div className="nav-divider" aria-hidden="true" />
+
+        {onDeleteWorkspace && totalInvoices > 0 && (
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={onDeleteWorkspace}
+            title="Delete all invoices and chat history in this workspace"
+          >
+            Delete my data
+          </button>
+        )}
 
         {/* Theme Toggle Button */}
         <button

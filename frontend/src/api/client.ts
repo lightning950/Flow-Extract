@@ -242,3 +242,33 @@ export const askInvoicesStream = async (
     error_code: finalEvent?.error_code,
   };
 };
+
+export interface WorkspaceJobItem {
+  id: string;
+  invoice_id: string;
+  status: 'queued' | 'running' | 'done' | 'failed';
+  attempts: number;
+  last_error?: string | null;
+}
+
+export const fetchJobs = async (): Promise<WorkspaceJobItem[]> => {
+  const { data } = await api.get<WorkspaceJobItem[]>('/jobs');
+  return data;
+};
+
+export const retryJob = async (jobId: string): Promise<void> => {
+  await api.post(`/jobs/${jobId}/retry`);
+};
+
+export const deleteWorkspace = async (): Promise<void> => {
+  await api.delete('/workspace');
+};
+
+export const fetchChatHistory = async (): Promise<Array<{ id: string; role: 'user' | 'assistant'; content: string; payload?: any }>> => {
+  const { data } = await api.get<{ messages: Array<{ id: string; role: 'user' | 'assistant'; content: string; payload?: any }> }>('/chat/history');
+  return data.messages || [];
+};
+
+export const clearChatHistory = async (): Promise<void> => {
+  await api.delete('/chat/history');
+};

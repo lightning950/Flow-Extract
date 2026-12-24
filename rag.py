@@ -1,12 +1,12 @@
+import os
 import shutil
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
-from langchain_chroma import Chroma
-from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_core.documents import Document
+
+from embedder import Embedder, get_embedder
 
 CHUNK_SIZE = 500
 CHUNK_OVERLAP = 50
@@ -15,10 +15,10 @@ EMBEDDING_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 DEFAULT_PERSIST_DIR = str(Path(__file__).resolve().parent / "rag_index")
 
 _embeddings_lock = threading.Lock()
-_embeddings_instance: HuggingFaceEmbeddings | None = None
+_embeddings_instance: Any = None
 
 _chroma_lock = threading.Lock()
-_chroma_cache: dict[str, Chroma] = {}
+_chroma_cache: dict[str, Any] = {}
 
 _raw_text_lock = threading.Lock()
 _raw_text_cache: dict[str, tuple[int, str]] = {}
@@ -33,25 +33,31 @@ def get_index_status() -> dict[str, Any]:
         return dict(_index_progress)
 
 
-def _get_embeddings() -> HuggingFaceEmbeddings:
+def _get_embeddings():
     """Lazy-load the local HuggingFace embedding model once in a thread-safe singleton."""
     global _embeddings_instance
     if _embeddings_instance is None:
         with _embeddings_lock:
             if _embeddings_instance is None:
+                from langchain_huggingface import HuggingFaceEmbeddings
+
                 _embeddings_instance = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL_NAME)
     return _embeddings_instance
 
 
 def warm_embeddings() -> None:
-    """Pre-load the embedding model (and Chroma handle if index exists) at server startup."""
+    """Pre-load the embedding model at startup only when running local MiniLM."""
+    if os.environ.get("STORAGE_BACKEND") == "postgres" or os.environ.get("EMBEDDER_BACKEND") == "gemini":
+        return
     _get_embeddings()
     if index_exists():
         _get_chroma(DEFAULT_PERSIST_DIR)
 
 
-def _get_chroma(persist_dir: str = DEFAULT_PERSIST_DIR) -> Chroma:
+def _get_chroma(persist_dir: str = DEFAULT_PERSIST_DIR):
     """Reuse a singleton Chroma client per persist directory, invalidated only on build_index."""
+    from langchain_chroma import Chroma
+
     key = str(Path(persist_dir).resolve())
     with _chroma_lock:
         db = _chroma_cache.get(key)
@@ -66,6 +72,9 @@ def build_index(docs: list[tuple[str, str, dict[str, Any]]] | list[tuple[str, st
     docs: list of (doc_id, text) or (doc_id, text, extra_metadata) tuples.
     Splits, embeds and stores them in Chroma, replacing any stale index.
     """
+    from langchain_chroma import Chroma
+    from langchain_core.documents import Document
+
     key = str(Path(persist_dir).resolve())
     with _chroma_lock:
         _chroma_cache.pop(key, None)
@@ -85,7 +94,7 @@ def build_index(docs: list[tuple[str, str, dict[str, Any]]] | list[tuple[str, st
                 extra_meta = {}
             if not text or not str(text).strip():
                 continue
-            meta = {"doc_id": doc_id, **extra_meta}
+            meta = {"doc_id": doc_id, "embed_model": EMBEDDING_MODEL_NAME, **extra_meta}
             for piece in splitter.split_text(str(text)):
                 chunks.append(Document(page_content=piece, metadata=meta))
 
@@ -95,6 +104,72 @@ def build_index(docs: list[tuple[str, str, dict[str, Any]]] | list[tuple[str, st
             db = Chroma.from_documents(chunks, _get_embeddings(), persist_directory=str(persist_path))
         _chroma_cache[key] = db
         return db
+
+
+def split_text_chunks(text: str) -> list[str]:
+    if not text or not text.strip():
+        return []
+    splitter = RecursiveCharacterTextSplitter(chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP)
+    return splitter.split_text(str(text))
+
+
+def index_invoice_chunks_with_embedder(
+    workspace_id: str,
+    invoice_id: str,
+    raw_text: str,
+    embedder: Optional[Embedder] = None,
+) -> int:
+    """Chunk, embed, and store an invoice's text in ChunkRepo tagged with embed_model."""
+    from storage import get_repos
+
+    emb = embedder or get_embedder()
+    pieces = split_text_chunks(raw_text)
+    if not pieces:
+        get_repos().chunks.delete_by_invoice(workspace_id, invoice_id)
+        return 0
+    vecs = emb.embed_documents(pieces)
+    payload = [(idx, piece, vec) for idx, (piece, vec) in enumerate(zip(pieces, vecs))]
+    return get_repos().chunks.replace_invoice_chunks(workspace_id, invoice_id, payload, emb.model_name)
+
+
+def search_invoice_text_with_embedder(
+    workspace_id: str,
+    query: str,
+    k: int = DEFAULT_SEARCH_K,
+    embedder: Optional[Embedder] = None,
+) -> list[dict[str, Any]]:
+    """Search ChunkRepo using the active embedder's model only (never mixing embed_models)."""
+    from storage import get_repos
+
+    if not query or not query.strip():
+        return []
+    emb = embedder or get_embedder()
+    qvec = emb.embed_query(query.strip())
+    repos = get_repos()
+    hits = repos.chunks.search(workspace_id, qvec, embed_model=emb.model_name, k=max(k * 3, 20))
+    inv_map = {r.id: r for r in repos.invoices.list_all(workspace_id)}
+
+    results: list[dict[str, Any]] = []
+    seen_doc_ids: set[str] = set()
+    for h in hits:
+        inv_rec = inv_map.get(h["invoice_id"])
+        if inv_rec and (inv_rec.extracted or {}).get("rejected"):
+            continue
+        doc_id = inv_rec.document_id if inv_rec else h["invoice_id"]
+        if doc_id in seen_doc_ids:
+            continue
+        seen_doc_ids.add(doc_id)
+        vendor = ((inv_rec.extracted or {}).get("invoice") or {}).get("vendor_name", "") if inv_rec else ""
+        results.append({
+            "document_id": doc_id,
+            "invoice_id": h["invoice_id"],
+            "vendor": vendor,
+            "text": h["text"],
+            "embed_model": h.get("embed_model", emb.model_name),
+        })
+        if len(results) >= k:
+            break
+    return results
 
 
 def search(query: str, k: int = 4, persist_dir: str = DEFAULT_PERSIST_DIR):
