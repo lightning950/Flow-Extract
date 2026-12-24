@@ -43,4 +43,5 @@ node_modules/
 /output_backup_20261113_192531
 /output_backup_20261113_192540
 /audit
-/arc-poses
+.local_state/
+.workspaces/

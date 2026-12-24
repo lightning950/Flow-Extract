@@ -6,6 +6,12 @@ frontend/dist/
 .git/
 .env
 rag_index/
+.local_state/
+.workspaces/
+samples/
+output/
+audit/
+benchmark/
 docs/
 _backup/
 *.log

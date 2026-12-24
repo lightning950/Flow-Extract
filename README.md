@@ -2,6 +2,8 @@
 
 > **Extract with an LLM. Verify with deterministic accounting rules. Export reconciliation-ready Excel.**
 
+**Live App:** [invoice-extractor-jbcq.onrender.com](https://invoice-extractor-jbcq.onrender.com/) *(each visitor gets an isolated, cookie-backed workspace on Render + Neon Postgres; if idle, the free-tier instance takes ~30–50s to wake on first load)*
+
 Most invoice OCR demos stop at *"look, the model returned JSON."* In real Accounts Payable (AP), that's where the actual problems start: a model can be 99% confident on a receipt whose subtotal + tax doesn't equal the total, miss a 10% service charge, charge IGST on an intra-state vendor, or silently pass a duplicate bill into payment.
 
 **FlowExtract** is a full-stack AP invoice processing and review studio built around a simple rule: **LLMs extract, Python verifies, and humans only touch the exceptions.**
@@ -136,14 +138,19 @@ invoice_extractor/
 ├── review_policy.py       # Single source of truth for needs_review gating
 ├── audit_log.py           # Thread-safe append-only JSONL audit log
 ├── ui_logic.py            # Result loading, KPIs, Excel/ZIP export builders
-├── server.py              # FastAPI REST API + static frontend serving
+├── analytics.py           # Deterministic AP analytics & RAG tools for Ask Arc
+├── chat.py                # Gemini tool-calling & SSE orchestration
+├── embedder.py            # LocalMiniLM (384d) & GeminiEmbedder (768d)
+├── jobs.py                # Durable async job worker, rate limits & magic-byte checks
+├── rag.py                 # Chunking, Chroma (dev) & pgvector (prod) search
+├── storage/               # Storage ports + files & Postgres/RLS backends
+├── migrations/            # Numbered SQL schema migrations (pgvector + RLS)
+├── workspace_auth.py      # Signed HMAC workspace cookie & 7-day retention
+├── server.py              # FastAPI REST API + SPA serving
 ├── api/                   # Plain-English validation & confidence explainers
 ├── frontend/              # React + TypeScript + Vite review UI
-├── docs/screenshots/      # README screenshots
-├── samples/               # Input invoices (PDF, images, EML)
-├── output/                # Extracted JSON records
-├── audit/                 # Per-invoice *.jsonl audit logs
-└── test_*.py              # Backend unit and integration tests
+├── docs/                  # Architecture, ADRs, and screenshots
+└── test_*.py              # Backend unit, contract, and hardening tests
 ```
 
 ---
@@ -164,7 +171,7 @@ python -m venv venv
 # macOS/Linux:
 # source venv/bin/activate
 
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 ```
 
 Create a `.env` file from `.env.example`:
@@ -214,17 +221,18 @@ Mounts `./samples`, `./output`, `./audit`, and `./rag_index` as persistent volum
 
 ## Running Tests
 
-**Backend** *(isolated from the live `audit/` directory via `INVOICE_AUDIT_DIR`)*:
+**Backend:**
 
 ```bash
-python -m unittest test_review_policy.py test_audit_log.py test_validate.py test_export.py
+python -m unittest test_storage_contracts.py test_production_hardening.py test_analytics.py test_upload_concurrency.py test_review_policy.py test_audit_log.py
+python test_validate.py
 ```
 
 **Frontend:**
 
 ```bash
 cd frontend
-node --experimental-strip-types --test src/utils/filterEngine.test.ts src/utils/exportState.test.ts src/utils/activityTimeline.test.ts
+node --experimental-strip-types --test src/utils/*.test.ts src/components/*.test.ts
 npm run build
 ```
 
