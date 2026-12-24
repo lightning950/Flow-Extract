@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: flowextract
+    runtime: docker
+    plan: free
+    region: singapore
+    autoDeploy: true
+    healthCheckPath: /api/health
+    envVars:
+      - key: STORAGE_BACKEND
+        value: postgres
+      - key: EMBEDDER_BACKEND
+        value: gemini
+      - key: EXTRACTION_MODE
+        value: async
+      - key: ENVIRONMENT
+        value: production
+      - key: PORT
+        value: "8000"
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: SECRET_KEY
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false

@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  backend-files:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements-prod.txt
+      - name: Run offline backend unit tests (files backend)
+        env:
+          STORAGE_BACKEND: files
+          EXTRACTION_MODE: sync
+        run: |
+          python -m unittest test_storage_contracts.py test_analytics.py test_upload_concurrency.py test_review_policy.py test_production_hardening.py
+          python test_validate.py
+
+  backend-postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: flowextract_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements-prod.txt
+      - name: Run Postgres + RLS contract tests
+        env:
+          DATABASE_URL_TEST: postgresql://postgres:postgres@localhost:5432/flowextract_test
+        run: python -m unittest test_storage_contracts.py
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: node --experimental-strip-types --test src/utils/*.test.ts src/components/*.test.ts
+      - run: npm run build
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: [backend-files, frontend]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build production image and verify non-root user
+        run: |
+          docker build -t flowextract:ci .
+          docker run --rm --entrypoint id flowextract:ci | grep -q "uid=1000"
+
+  eval-dispatch:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - name: Run retrieval eval (local MiniLM)
+        run: python eval_rag.py --skip-chat --embedder local

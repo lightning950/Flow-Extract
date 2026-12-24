@@ -227,3 +227,25 @@ cd frontend
 node --experimental-strip-types --test src/utils/filterEngine.test.ts src/utils/exportState.test.ts src/utils/activityTimeline.test.ts
 npm run build
 ```
+
+---
+
+## Production Deployment & Architecture
+
+FlowExtract runs statelessly on Render's free tier (`STORAGE_BACKEND=postgres`, `EXTRACTION_MODE=async`, `EMBEDDER_BACKEND=gemini`) backed by managed **Neon Postgres + `pgvector`**:
+
+- See [docs/architecture.md](docs/architecture.md) for the Postgres ER diagram, async upload & chat sequence flows, and threat model.
+- See [docs/adr/002-production-decisions.md](docs/adr/002-production-decisions.md) and [docs/adr-001-vector-search.md](docs/adr-001-vector-search.md) for design decisions.
+- See [DEPLOY.md](DEPLOY.md) and [render.yaml](render.yaml) for Neon, Render, and UptimeRobot setup.
+
+### Retrieval Evaluation (`eval_rag.py`, 106 chunks across 11 invoices)
+
+| Embedder | Dimensions | hit@1 | hit@3 |
+|---|---|---|---|
+| `sentence-transformers/all-MiniLM-L6-v2` (local dev) | 384 | 11/16 (68.8%) | 16/16 (100.0%) |
+| `gemini-embedding-001` (production) | 768 | 16/16 (100.0%) | 16/16 (100.0%) |
+
+### Known Limitations
+- **Free-tier bounds:** Workspaces are capped at 25 invoices / 30 MB (5 MB per file, 10 PDF pages) and retained for 7 days of inactivity to stay within Neon's 1 GB free plan.
+- **Cold starts:** Without an external UptimeRobot ping on `/api/health`, Render's free tier sleeps after ~15 minutes of inactivity (~30–50s wake-up, handled by the UI's "Waking up server" retry flow).
+- **Single-worker process:** `JobWorkerPool` runs in-process (`--workers 1`) to fit inside 512 MB RAM; horizontal scaling would require moving workers to a separate queue/process.
