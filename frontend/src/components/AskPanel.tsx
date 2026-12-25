@@ -1,16 +1,29 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import type { ChatMessage, ChatRow, ChatRowsTotals, ConversationSummary } from '../types';
+import type {
+  ChatMessage,
+  ChatRow,
+  ChatRowsTotals,
+  ConversationSummary,
+  SuggestionChip,
+  SuggestionsPayload,
+  UsageMemorySummary,
+} from '../types';
 import {
   askInvoicesStream,
+  clearUsageMemory,
   createConversation,
   deleteConversation,
   fetchChatHistory,
   fetchConversationMessages,
   fetchConversations,
+  fetchSuggestions,
+  fetchUsageMemory,
+  recordVisitSnapshot,
   renameConversation,
   restoreConversation,
+  setPersonalizationEnabled,
 } from '../api/client';
 import { formatDisplayDate, formatMoney } from '../utils/format';
 import {
@@ -224,7 +237,11 @@ export const AskPanel: React.FC<AskPanelProps> = ({
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [recentQuestions, setRecentQuestions] = useState<string[]>([]);
   const [recallIdx, setRecallIdx] = useState<number>(-1);
-  const [panelView, setPanelView] = useState<'chat' | 'history'>('chat');
+  const [panelView, setPanelView] = useState<'chat' | 'history' | 'memory'>('chat');
+  const [suggestions, setSuggestions] = useState<SuggestionsPayload | null>(null);
+  const [followups, setFollowups] = useState<SuggestionChip[]>([]);
+  const [usageMemory, setUsageMemory] = useState<UsageMemorySummary | null>(null);
+  const [memoryLoading, setMemoryLoading] = useState(false);
   const [historySearch, setHistorySearch] = useState('');
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
@@ -304,6 +321,45 @@ export const AskPanel: React.FC<AskPanelProps> = ({
       setHistoryLoading(false);
     }
   };
+
+  const refreshSuggestions = async (convId?: string | null) => {
+    try {
+      const s = await fetchSuggestions(convId ?? activeConvIdRef.current);
+      setSuggestions(s);
+    } catch {
+      // ignore
+    }
+  };
+
+  const refreshMemory = async () => {
+    setMemoryLoading(true);
+    try {
+      const mem = await fetchUsageMemory();
+      setUsageMemory(mem);
+    } catch {
+      // ignore
+    } finally {
+      setMemoryLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void refreshSuggestions(activeConvId);
+  }, [activeConvId, workspaceMeta?.totalInvoices]);
+
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') {
+        void recordVisitSnapshot().catch(() => {});
+      }
+    };
+    window.addEventListener('pagehide', onHide);
+    document.addEventListener('visibilitychange', onHide);
+    return () => {
+      window.removeEventListener('pagehide', onHide);
+      document.removeEventListener('visibilitychange', onHide);
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -517,10 +573,12 @@ export const AskPanel: React.FC<AskPanelProps> = ({
 
       if (activeConvIdRef.current === targetConvId) {
         completeRequest(res);
+        setFollowups(res.suggestions || []);
       }
       onAnswerArrived?.();
       setPendingByConv((prev) => ({ ...prev, [targetConvId]: false }));
       void refreshConversations();
+      void refreshSuggestions(targetConvId);
     } catch (err: any) {
       if (!isLatestForConv()) return;
       const navOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
@@ -679,26 +737,42 @@ export const AskPanel: React.FC<AskPanelProps> = ({
   );
 
   const statusCountsLine = workspaceMeta
-    ? `${workspaceMeta.validCount} ready · ${workspaceMeta.rejectedCount} rejected`
+    ? `${workspaceMeta.validCount} ${workspaceMeta.validCount === 1 ? 'invoice' : 'invoices'} · ${workspaceMeta.rejectedCount} rejected`
     : undefined;
+
+  const handleChipAction = (chip: SuggestionChip) => {
+    if (chip.action === 'open_doc' && chip.doc_id) {
+      onSelectDocId(chip.doc_id);
+      return;
+    }
+    void sendQuestion(chip.prompt);
+  };
+
+  const activeStartChips: SuggestionChip[] = (
+    suggestions?.start_chips && suggestions.start_chips.length > 0
+      ? suggestions.start_chips
+      : starterPrompts.slice(0, 3).map((p) => ({ label: p, prompt: p }))
+  ).slice(0, 3);
 
   return (
     <div className="ask-panel" hidden={!isActive}>
       <div className="ask-panel-head">
-        {panelView === 'history' ? (
+        {panelView === 'history' || panelView === 'memory' ? (
           <div className="ask-history-head">
             <button
               type="button"
               className="icon-btn"
-              aria-label="Back to chat"
-              title="Back to chat"
-              onClick={() => setPanelView('chat')}
+              aria-label={panelView === 'memory' ? 'Back to chats' : 'Back to chat'}
+              title={panelView === 'memory' ? 'Back to chats' : 'Back to chat'}
+              onClick={() => setPanelView(panelView === 'memory' ? 'history' : 'chat')}
             >
               <svg viewBox="0 0 16 16" aria-hidden="true">
                 <path d="M10 3.5L5.5 8 10 12.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
               </svg>
             </button>
-            <h3 className="ask-panel-title">Chats</h3>
+            <h3 className="ask-panel-title">
+              {panelView === 'memory' ? 'What Arc remembers' : 'Chats'}
+            </h3>
           </div>
         ) : (
           <div className="arc-header-row">
@@ -899,7 +973,108 @@ export const AskPanel: React.FC<AskPanelProps> = ({
               </button>
             </div>
           )}
-          <div className="ask-history-footer">Chats are kept for 7 days of inactivity.</div>
+          <div className="ask-history-footer">
+            <span>Chats are kept for 7 days of inactivity.</span>
+            <button
+              type="button"
+              className="link ask-memory-link"
+              onClick={() => {
+                setPanelView('memory');
+                void refreshMemory();
+              }}
+            >
+              What Arc remembers
+            </button>
+          </div>
+        </div>
+      ) : panelView === 'memory' ? (
+        <div className="ask-panel-body ask-memory-body">
+          {memoryLoading && !usageMemory ? (
+            <div className="ask-history-skeleton" aria-busy="true">
+              <div className="skel-line" />
+              <div className="skel-line" />
+            </div>
+          ) : (
+            <>
+              <div className="ask-memory-row">
+                <div>
+                  <div className="ask-memory-label">Personalization</div>
+                  <div className="ask-memory-sub">
+                    Adapt starter chips from your frequent questions and visits.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={usageMemory?.personalization_enabled ?? true}
+                  className={`ask-switch${(usageMemory?.personalization_enabled ?? true) ? ' is-on' : ''}`}
+                  onClick={async () => {
+                    const next = !(usageMemory?.personalization_enabled ?? true);
+                    const saved = await setPersonalizationEnabled(next);
+                    setUsageMemory((prev) => (prev ? { ...prev, personalization_enabled: saved } : prev));
+                    void refreshSuggestions(activeConvId);
+                  }}
+                >
+                  {(usageMemory?.personalization_enabled ?? true) ? 'On' : 'Off'}
+                </button>
+              </div>
+
+              <div className="ask-memory-section">
+                <div className="ask-memory-section-title">Top topics</div>
+                {usageMemory?.top_intents?.length ? (
+                  <div className="ask-pill-row">
+                    {usageMemory.top_intents.map((t) => (
+                      <span key={t.intent} className="ask-memory-tag">
+                        {t.intent.replace('_', ' ')} ({t.count})
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="ask-memory-empty">No topics recorded yet.</p>
+                )}
+              </div>
+
+              <div className="ask-memory-section">
+                <div className="ask-memory-section-title">Frequent vendors &amp; categories</div>
+                {usageMemory?.frequent_vendors?.length || usageMemory?.frequent_categories?.length ? (
+                  <div className="ask-pill-row">
+                    {usageMemory.frequent_vendors.map((v) => (
+                      <span key={v.vendor} className="ask-memory-tag">{v.vendor}</span>
+                    ))}
+                    {usageMemory.frequent_categories.map((c) => (
+                      <span key={c.category} className="ask-memory-tag">{c.category}</span>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="ask-memory-empty">None recorded yet.</p>
+                )}
+              </div>
+
+              <div className="ask-memory-section">
+                <div className="ask-memory-section-title">Last visit</div>
+                <p className="ask-memory-empty">
+                  {usageMemory?.last_visit_at ? formatDisplayDate(usageMemory.last_visit_at) : 'Current session'}
+                </p>
+              </div>
+
+              <p className="ask-memory-privacy">
+                Stored for this browser's workspace and deleted after 7 days of inactivity.
+              </p>
+
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={async () => {
+                  await clearUsageMemory();
+                  await refreshMemory();
+                  void refreshSuggestions(activeConvId);
+                  showInlineNotice('Usage memory cleared');
+                }}
+              >
+                Clear memory
+              </button>
+            </>
+          )}
         </div>
       ) : (
       <div className="ask-panel-body" ref={scrollRef}>
@@ -950,33 +1125,88 @@ export const AskPanel: React.FC<AskPanelProps> = ({
               </div>
             </div>
           ) : (
-            <div className="chat-empty">
-              <div className="chat-welcome-hero">
-                <Arc state={arcState} size="welcome" interactive />
+            <div className="chat-empty chat-start-state">
+              <div className="chat-start-greeting">
                 <h4 className="chat-empty-title">Hi, I'm Arc.</h4>
                 <p className="chat-welcome-line">
                   {workspaceMeta
-                    ? `Ask anything about your ${workspaceMeta.validCount} ${workspaceMeta.validCount === 1 ? 'invoice' : 'invoices'}`
-                    : 'Ask anything about your invoices'}
+                    ? `Ask anything about your ${workspaceMeta.validCount} ${workspaceMeta.validCount === 1 ? 'invoice' : 'invoices'}.`
+                    : 'Ask anything about your invoices.'}
                 </p>
               </div>
-              <div className="chat-starters" role="group" aria-label="Suggested questions">
-                {starterPrompts.map((prompt) => (
-                  <button
-                    key={prompt}
-                    type="button"
-                    className="chat-starter-btn"
-                    onClick={() => void sendQuestion(prompt)}
-                  >
-                    {prompt}
-                  </button>
-                ))}
+
+              {suggestions?.since_last_visit && (
+                <div className="ask-delta-card">
+                  <div className="ask-delta-title">Since your last visit</div>
+                  <div className="ask-delta-body">
+                    {suggestions.since_last_visit.invoice_delta !== 0 && (
+                      <span>
+                        {suggestions.since_last_visit.invoice_delta > 0 ? '+' : ''}
+                        {suggestions.since_last_visit.invoice_delta} invoices
+                      </span>
+                    )}
+                    {suggestions.since_last_visit.review_delta !== 0 && (
+                      <span>
+                        {suggestions.since_last_visit.review_delta > 0 ? '+' : ''}
+                        {suggestions.since_last_visit.review_delta} needs review
+                      </span>
+                    )}
+                    {suggestions.since_last_visit.mismatch_delta !== 0 && (
+                      <span>
+                        {suggestions.since_last_visit.mismatch_delta > 0 ? '+' : ''}
+                        {suggestions.since_last_visit.mismatch_delta} mismatches
+                      </span>
+                    )}
+                  </div>
+                  {onShowQueueTab && suggestions.since_last_visit.needs_review_count > 0 && (
+                    <button
+                      type="button"
+                      className="link ask-delta-action"
+                      onClick={() => onShowQueueTab('NEEDS_REVIEW')}
+                    >
+                      Open Review
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {suggestions?.continue_chat && (
+                <button
+                  type="button"
+                  className="ask-continue-row"
+                  onClick={() => void handleOpenConversation(suggestions.continue_chat!.id)}
+                >
+                  <span className="ask-continue-label">Continue</span>
+                  <span className="ask-continue-title">{suggestions.continue_chat.title}</span>
+                </button>
+              )}
+
+              <div className="ask-try-block">
+                <span className="ask-try-label">Try</span>
+                <div className="ask-pill-row" role="group" aria-label="Suggested questions">
+                  {activeStartChips.map((chip) => (
+                    <button
+                      key={chip.label}
+                      type="button"
+                      className="ask-pill-chip"
+                      onClick={() => handleChipAction(chip)}
+                    >
+                      {chip.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
           )
         ) : (
           <div className="chat-messages">
-            {messages.map((msg) => (
+            {messages.map((msg, msgIdx) => {
+              const isLatestAssistant =
+                msg.role === 'assistant' &&
+                msgIdx === messages.length - 1 &&
+                msg.loaderStatus !== 'working' &&
+                !msg.error;
+              return (
               <div
                 key={msg.id}
                 className={`chat-msg ${msg.role === 'user' ? 'user' : 'assistant'}${msg.error ? ' error' : ''}${msg.complete === false && !msg.error ? ' incomplete' : ''}`}
@@ -1103,8 +1333,24 @@ export const AskPanel: React.FC<AskPanelProps> = ({
                     </ul>
                   </details>
                 )}
+                {isLatestAssistant && followups.length > 0 && (
+                  <div className="ask-pill-row ask-followups-row" role="group" aria-label="Follow-up suggestions">
+                    {followups.slice(0, 3).map((chip) => (
+                      <button
+                        key={chip.label}
+                        type="button"
+                        className="ask-pill-chip"
+                        disabled={isLoading}
+                        onClick={() => handleChipAction(chip)}
+                      >
+                        {chip.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

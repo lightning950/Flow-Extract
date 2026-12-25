@@ -976,6 +976,167 @@ class PostgresBlobStore:
                 )
 
 
+class PostgresMemoryRepo:
+    def __init__(self, pm: PostgresPoolManager) -> None:
+        self.pm = pm
+
+    def record_ask_event(
+        self,
+        workspace_id: str,
+        conversation_id: Optional[str],
+        intent_key: str,
+        params: dict[str, Any],
+        data_version: str,
+    ) -> None:
+        if not self.get_personalization_enabled(workspace_id):
+            return
+        norm_params = params or {}
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id FROM ask_events
+                    WHERE workspace_id = %s
+                      AND conversation_id IS NOT DISTINCT FROM %s
+                      AND intent_key = %s
+                      AND params = %s::jsonb
+                      AND data_version = %s
+                    LIMIT 1
+                    """,
+                    (workspace_id, conversation_id, intent_key, json.dumps(norm_params), data_version),
+                )
+                row = cur.fetchone()
+                if row:
+                    cur.execute(
+                        "UPDATE ask_events SET asked_at = NOW() WHERE workspace_id = %s AND id = %s",
+                        (workspace_id, row[0]),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO ask_events (id, workspace_id, conversation_id, intent_key, params, data_version)
+                        VALUES (%s, %s, %s, %s, %s::jsonb, %s)
+                        """,
+                        (str(uuid.uuid4()), workspace_id, conversation_id, intent_key, json.dumps(norm_params), data_version),
+                    )
+
+    def list_ask_events(self, workspace_id: str, limit: int = 200) -> list[dict[str, Any]]:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, conversation_id, intent_key, params, data_version, asked_at::text
+                    FROM ask_events
+                    WHERE workspace_id = %s
+                    ORDER BY asked_at DESC
+                    LIMIT %s
+                    """,
+                    (workspace_id, int(limit)),
+                )
+                return [
+                    {
+                        "id": r[0],
+                        "conversation_id": r[1],
+                        "intent_key": r[2],
+                        "params": r[3] or {},
+                        "data_version": r[4],
+                        "asked_at": r[5],
+                    }
+                    for r in cur.fetchall()
+                ]
+
+    def record_visit_snapshot(
+        self,
+        workspace_id: str,
+        data_version: str,
+        invoice_count: int,
+        needs_review_count: int,
+        mismatch_count: int,
+    ) -> dict[str, Any]:
+        if not self.get_personalization_enabled(workspace_id):
+            return {}
+        sid = str(uuid.uuid4())
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO visit_snapshots (id, workspace_id, data_version, invoice_count, needs_review_count, mismatch_count)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    RETURNING taken_at::text
+                    """,
+                    (sid, workspace_id, data_version, int(invoice_count), int(needs_review_count), int(mismatch_count)),
+                )
+                taken_at = cur.fetchone()[0]
+            return {
+                "id": sid,
+                "taken_at": taken_at,
+                "data_version": data_version,
+                "invoice_count": int(invoice_count),
+                "needs_review_count": int(needs_review_count),
+                "mismatch_count": int(mismatch_count),
+            }
+
+    def get_latest_snapshot(self, workspace_id: str) -> Optional[dict[str, Any]]:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, taken_at::text, data_version, invoice_count, needs_review_count, mismatch_count
+                    FROM visit_snapshots
+                    WHERE workspace_id = %s
+                    ORDER BY taken_at DESC
+                    LIMIT 1
+                    """,
+                    (workspace_id,),
+                )
+                r = cur.fetchone()
+                if not r:
+                    return None
+                return {
+                    "id": r[0],
+                    "taken_at": r[1],
+                    "data_version": r[2],
+                    "invoice_count": int(r[3]),
+                    "needs_review_count": int(r[4]),
+                    "mismatch_count": int(r[5]),
+                }
+
+    def get_personalization_enabled(self, workspace_id: str) -> bool:
+        with self.pm.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT personalization_enabled FROM workspaces WHERE id = %s",
+                    (workspace_id,),
+                )
+                row = cur.fetchone()
+                return bool(row[0]) if row else True
+
+    def set_personalization_enabled(self, workspace_id: str, enabled: bool) -> bool:
+        with self.pm.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE workspaces SET personalization_enabled = %s WHERE id = %s",
+                    (bool(enabled), workspace_id),
+                )
+            conn.commit()
+            return bool(enabled)
+
+    def clear_memory(self, workspace_id: str) -> None:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM ask_events WHERE workspace_id = %s", (workspace_id,))
+                cur.execute("DELETE FROM visit_snapshots WHERE workspace_id = %s", (workspace_id,))
+
+    def get_memory_summary(self, workspace_id: str) -> dict[str, Any]:
+        from storage.files_backend import _summarize_usage_memory
+
+        events = self.list_ask_events(workspace_id, limit=500)
+        latest = self.get_latest_snapshot(workspace_id)
+        snaps = [latest] if latest else []
+        enabled = self.get_personalization_enabled(workspace_id)
+        return _summarize_usage_memory(events, snaps, enabled)
+
+
 def build_postgres_repos(dsn: str) -> tuple[RepoBundle, PostgresPoolManager]:
     pm = PostgresPoolManager(dsn)
     bundle = RepoBundle(
@@ -985,6 +1146,7 @@ def build_postgres_repos(dsn: str) -> tuple[RepoBundle, PostgresPoolManager]:
         conversations=PostgresConversationRepo(pm),
         chat=PostgresChatRepo(pm),
         answer_cache=PostgresAnswerCacheRepo(pm),
+        memory=PostgresMemoryRepo(pm),
         audit=PostgresAuditRepo(pm),
         jobs=PostgresJobRepo(pm),
         usage=PostgresUsageRepo(pm),

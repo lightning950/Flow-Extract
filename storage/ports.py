@@ -136,6 +136,31 @@ class AnswerCacheRepo(Protocol):
     def invalidate_workspace(self, workspace_id: str) -> None: ...
 
 
+class MemoryRepo(Protocol):
+    def record_ask_event(
+        self,
+        workspace_id: str,
+        conversation_id: Optional[str],
+        intent_key: str,
+        params: dict[str, Any],
+        data_version: str,
+    ) -> None: ...
+    def list_ask_events(self, workspace_id: str, limit: int = 200) -> list[dict[str, Any]]: ...
+    def record_visit_snapshot(
+        self,
+        workspace_id: str,
+        data_version: str,
+        invoice_count: int,
+        needs_review_count: int,
+        mismatch_count: int,
+    ) -> dict[str, Any]: ...
+    def get_latest_snapshot(self, workspace_id: str) -> Optional[dict[str, Any]]: ...
+    def get_personalization_enabled(self, workspace_id: str) -> bool: ...
+    def set_personalization_enabled(self, workspace_id: str, enabled: bool) -> bool: ...
+    def clear_memory(self, workspace_id: str) -> None: ...
+    def get_memory_summary(self, workspace_id: str) -> dict[str, Any]: ...
+
+
 class ChatRepo(Protocol):
     def append_message(
         self, workspace_id: str, msg: dict[str, Any], conversation_id: Optional[str] = None
@@ -192,6 +217,7 @@ class RepoBundle:
     conversations: ConversationRepo
     chat: ChatRepo
     answer_cache: AnswerCacheRepo
+    memory: MemoryRepo
     audit: AuditRepo
     jobs: JobRepo
     usage: UsageRepo

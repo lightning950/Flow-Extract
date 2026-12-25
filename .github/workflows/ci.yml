@@ -22,7 +22,7 @@ jobs:
           STORAGE_BACKEND: files
           EXTRACTION_MODE: sync
         run: |
-          python -m unittest test_storage_contracts.py test_conversations_and_cache.py test_analytics.py test_upload_concurrency.py test_review_policy.py test_production_hardening.py
+          python -m unittest test_storage_contracts.py test_conversations_and_cache.py test_suggestions_and_memory.py test_analytics.py test_upload_concurrency.py test_review_policy.py test_production_hardening.py
           python test_validate.py
 
   backend-postgres:
@@ -52,7 +52,7 @@ jobs:
       - name: Run Postgres + RLS contract tests
         env:
           DATABASE_URL_TEST: postgresql://postgres:postgres@localhost:5432/flowextract_test
-        run: python -m unittest test_storage_contracts.py test_conversations_and_cache.py
+        run: python -m unittest test_storage_contracts.py test_conversations_and_cache.py test_suggestions_and_memory.py
 
   frontend:
     runs-on: ubuntu-latest

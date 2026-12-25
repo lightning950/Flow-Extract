@@ -15,9 +15,9 @@ const SIZE_KEY_MAP: Record<ArcSize, PoseSizeKey> = {
 };
 
 const DISPLAY_PX: Record<ArcSize, number> = {
-  header: 36,
+  header: 28,
   launcher: 56,
-  welcome: 140,
+  welcome: 72,
 };
 
 const PRELOADED_READY: Record<PoseSizeKey, string> = {

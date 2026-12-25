@@ -235,6 +235,44 @@ export interface ChatResponse {
   used_context?: boolean;
   cached?: boolean;
   conversation_id?: string;
+  suggestions?: SuggestionChip[];
+}
+
+export interface SuggestionChip {
+  label: string;
+  prompt: string;
+  intent_key?: string;
+  params?: Record<string, any>;
+  action?: 'open_doc' | 'export_audit';
+  doc_id?: string;
+  score?: number;
+}
+
+export interface SinceLastVisitDelta {
+  taken_at?: string;
+  invoice_delta: number;
+  review_delta: number;
+  mismatch_delta: number;
+  invoice_count: number;
+  needs_review_count: number;
+  mismatch_count: number;
+}
+
+export interface SuggestionsPayload {
+  start_chips: SuggestionChip[];
+  followups: SuggestionChip[];
+  since_last_visit: SinceLastVisitDelta | null;
+  continue_chat: ConversationSummary | null;
+  personalization_enabled: boolean;
+}
+
+export interface UsageMemorySummary {
+  personalization_enabled: boolean;
+  top_intents: Array<{ intent: string; count: number }>;
+  frequent_vendors: Array<{ vendor: string; count: number }>;
+  frequent_categories: Array<{ category: string; count: number }>;
+  last_visit_at: string | null;
+  event_count: number;
 }
 
 export interface ConversationSummary {

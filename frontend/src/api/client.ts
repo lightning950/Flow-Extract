@@ -1,5 +1,5 @@
 import axios from 'axios';
-import type { KPIs, InvoiceSummaryItem, InvoiceDetailResponse, InvoiceData, AuditEvent, FieldConfidence, ConfidenceNote, ChatResponse, ConversationSummary } from '../types';
+import type { KPIs, InvoiceSummaryItem, InvoiceDetailResponse, InvoiceData, AuditEvent, FieldConfidence, ConfidenceNote, ChatResponse, ConversationSummary, SuggestionsPayload, UsageMemorySummary } from '../types';
 
 const api = axios.create({
   baseURL: '/api',
@@ -248,6 +248,7 @@ export const askInvoicesStream = async (
     used_context: finalEvent?.used_context,
     cached: finalEvent?.cached,
     conversation_id: finalEvent?.conversation_id,
+    suggestions: finalEvent?.suggestions,
   };
 };
 
@@ -352,4 +353,29 @@ export const fetchConversationMessages = async (
     messages: Array<{ id: string; conversation_id?: string; role: 'user' | 'assistant'; content: string; payload?: any }>;
   }>(`/conversations/${conversationId}/messages`);
   return data;
+};
+
+export const fetchSuggestions = async (conversationId?: string | null): Promise<SuggestionsPayload> => {
+  const { data } = await api.get<SuggestionsPayload>('/suggestions', {
+    params: conversationId ? { conversation_id: conversationId } : undefined,
+  });
+  return data;
+};
+
+export const recordVisitSnapshot = async (): Promise<void> => {
+  await api.post('/chat/snapshot');
+};
+
+export const fetchUsageMemory = async (): Promise<UsageMemorySummary> => {
+  const { data } = await api.get<UsageMemorySummary>('/memory');
+  return data;
+};
+
+export const clearUsageMemory = async (): Promise<void> => {
+  await api.delete('/memory');
+};
+
+export const setPersonalizationEnabled = async (enabled: boolean): Promise<boolean> => {
+  const { data } = await api.patch<{ personalization_enabled: boolean }>('/memory/personalization', { enabled });
+  return data.personalization_enabled;
 };

@@ -36,6 +36,7 @@ from audit_log import _get_audit_dir, append_event, get_events
 import chat as invoice_chat
 import jobs as invoice_jobs
 import rag as invoice_rag
+import suggestions as invoice_suggestions
 from review_policy import GATING_CONFIDENCE_FIELDS, compute_needs_review
 from storage import get_repos
 from workspace_auth import RETENTION_DAYS, clear_workspace_cookie, get_workspace
@@ -49,6 +50,7 @@ from ui_logic import (
     find_sample_file,
     generate_export_excel,
     generate_export_zip,
+    get_workspace_data_version,
     invalidate_results_cache,
     is_postgres_backend,
     load_results,
@@ -310,6 +312,102 @@ def get_conversation_messages(conversation_id: str, workspace_id: str = Depends(
     }
 
 
+class PersonalizationRequest(BaseModel):
+    enabled: bool
+
+
+def _build_suggestions_payload(
+    workspace_id: str,
+    conversation_id: Optional[str] = None,
+    last_outcome: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    repos = get_repos()
+    results = load_workspace_results(workspace_id)
+    data_ver = get_workspace_data_version(workspace_id)
+    latest_snap = repos.memory.get_latest_snapshot(workspace_id)
+    ask_events = repos.memory.list_ask_events(workspace_id, limit=200)
+    enabled = repos.memory.get_personalization_enabled(workspace_id)
+    facts = invoice_suggestions.compute_workspace_facts(results, latest_snap)
+    sugg = invoice_suggestions.compute_suggestions(
+        facts=facts,
+        ask_events=ask_events,
+        current_conv_id=conversation_id,
+        last_outcome=last_outcome,
+        data_version=data_ver,
+        personalization_enabled=enabled,
+    )
+    # Find last non-empty chat updated within 7 days
+    continue_chat = None
+    convs = repos.conversations.list_conversations(workspace_id)
+    cutoff = datetime.now(timezone.utc).timestamp() - 7 * 86400
+    for c in convs:
+        if c.message_count > 0:
+            try:
+                t = datetime.fromisoformat(str(c.updated_at).replace("Z", "+00:00")).timestamp()
+                if t >= cutoff:
+                    continue_chat = _conv_to_dict(c)
+                    break
+            except Exception:
+                continue_chat = _conv_to_dict(c)
+                break
+    return {
+        "start_chips": sugg["start_chips"],
+        "followups": sugg["followups"],
+        "since_last_visit": sugg["since_last_visit"],
+        "continue_chat": continue_chat,
+        "personalization_enabled": enabled,
+    }
+
+
+@app.get("/api/suggestions")
+def get_suggestions(
+    conversation_id: Optional[str] = None,
+    workspace_id: str = Depends(get_workspace),
+):
+    """Return deterministic start chips, follow-ups, since-last-visit delta, and continue-chat."""
+    return _build_suggestions_payload(workspace_id, conversation_id=conversation_id)
+
+
+@app.post("/api/chat/snapshot")
+def record_chat_snapshot(workspace_id: str = Depends(get_workspace)):
+    """Record a visit snapshot for 'Since your last visit' deltas."""
+    repos = get_repos()
+    results = load_workspace_results(workspace_id)
+    data_ver = get_workspace_data_version(workspace_id)
+    facts = invoice_suggestions.compute_workspace_facts(results)
+    snap = repos.memory.record_visit_snapshot(
+        workspace_id,
+        data_ver,
+        facts["total_count"],
+        facts["needs_review_count"],
+        facts["mismatch_count"],
+    )
+    return {"status": "ok", "snapshot": snap}
+
+
+@app.get("/api/memory")
+def get_usage_memory(workspace_id: str = Depends(get_workspace)):
+    """Return transparency summary of what Arc remembers for this workspace."""
+    return get_repos().memory.get_memory_summary(workspace_id)
+
+
+@app.delete("/api/memory")
+def clear_usage_memory(workspace_id: str = Depends(get_workspace)):
+    """Delete ask_events and visit_snapshots for this workspace."""
+    get_repos().memory.clear_memory(workspace_id)
+    return {"status": "cleared"}
+
+
+@app.patch("/api/memory/personalization")
+def set_usage_personalization(
+    body: PersonalizationRequest,
+    workspace_id: str = Depends(get_workspace),
+):
+    """Toggle personalization on/off for this workspace."""
+    enabled = get_repos().memory.set_personalization_enabled(workspace_id, body.enabled)
+    return {"personalization_enabled": enabled}
+
+
 @app.get("/api/chat/history")
 def get_chat_history(workspace_id: str = Depends(get_workspace)):
     """Return persistent chat history for the active (most recently updated) conversation."""
@@ -378,8 +476,8 @@ def _persist_chat_turn(
     conversation_id: Optional[str],
     question: str,
     res: dict[str, Any],
-) -> Optional[str]:
-    """Persist a completed user/assistant turn and auto-title new conversations."""
+) -> tuple[Optional[str], list[dict[str, Any]]]:
+    """Persist a completed user/assistant turn, auto-title new conversations, and record usage memory."""
     repos = get_repos()
     cid = conversation_id
     conv = repos.conversations.get(workspace_id, cid) if cid else repos.conversations.get_active(workspace_id)
@@ -395,7 +493,33 @@ def _persist_chat_turn(
     if conv.title_source == "auto" and (conv.title == "New chat" or conv.message_count == 0):
         auto_title = invoice_chat.generate_conversation_title(question, res.get("tool_calls"))
         repos.conversations.rename(workspace_id, cid, auto_title, title_source="auto")
-    return cid
+
+    # Record deterministic usage memory + 30m session snapshot
+    data_ver = get_workspace_data_version(workspace_id)
+    intent_key, params = invoice_suggestions.extract_intent(res.get("tool_calls"), question)
+    prev_events = repos.memory.list_ask_events(workspace_id, limit=1)
+    if prev_events:
+        try:
+            prev_ts = datetime.fromisoformat(str(prev_events[0]["asked_at"]).replace("Z", "+00:00"))
+            if (datetime.now(timezone.utc) - prev_ts).total_seconds() > 1800:
+                results_now = load_workspace_results(workspace_id)
+                facts_now = invoice_suggestions.compute_workspace_facts(results_now)
+                repos.memory.record_visit_snapshot(
+                    workspace_id,
+                    data_ver,
+                    facts_now["total_count"],
+                    facts_now["needs_review_count"],
+                    facts_now["mismatch_count"],
+                )
+        except Exception:
+            pass
+    repos.memory.record_ask_event(workspace_id, cid, intent_key, params, data_ver)
+
+    outcome_for_sugg = dict(res.get("outcome") or {})
+    if intent_key in {"spend_summary", "audit"} and not outcome_for_sugg.get("kind"):
+        outcome_for_sugg["kind"] = intent_key
+    sugg = _build_suggestions_payload(workspace_id, conversation_id=cid, last_outcome=outcome_for_sugg or None)
+    return cid, sugg["followups"]
 
 
 @app.post("/api/chat")
@@ -443,8 +567,9 @@ def chat_with_invoices(
         res = invoice_chat.ask_invoices(body.message, history=body.history, workspace_id=workspace_id)
         repos.usage.increment(day, f"ws:{workspace_id}", "chat", 1)
         if res.get("kind") in {"answer", "greeting", "off_topic", "no_results"}:
-            cid = _persist_chat_turn(workspace_id, body.conversation_id, body.message, res)
+            cid, followups = _persist_chat_turn(workspace_id, body.conversation_id, body.message, res)
             res["conversation_id"] = cid
+            res["suggestions"] = followups
         return res
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -490,9 +615,14 @@ def chat_with_invoices_stream(
         )
 
     q_events: _queue.Queue[tuple[str, dict[str, Any]] | None] = _queue.Queue()
+    buffered_final: dict[str, Any] = {}
 
     def _emit(ev: dict[str, Any]) -> None:
         ev_type = str(ev.get("type") or "message")
+        if ev_type == "final":
+            buffered_final.clear()
+            buffered_final.update(ev)
+            return
         q_events.put((ev_type, ev))
 
     def _worker() -> None:
@@ -501,10 +631,16 @@ def chat_with_invoices_stream(
                 body.message, history=body.history, on_event=_emit, workspace_id=workspace_id
             )
             repos.usage.increment(day, f"ws:{workspace_id}", "chat", 1)
+            cid = body.conversation_id
+            followups: list[dict[str, Any]] = []
             if res.get("kind") in {"answer", "greeting", "off_topic", "no_results"}:
-                _persist_chat_turn(workspace_id, body.conversation_id, body.message, res)
-            # Ensure pre-model/error responses also emit a final event
-            if res.get("kind") in {"empty_workspace", "no_valid_invoices", "indexing", "error"}:
+                cid, followups = _persist_chat_turn(workspace_id, body.conversation_id, body.message, res)
+
+            if buffered_final:
+                buffered_final["conversation_id"] = cid
+                buffered_final["suggestions"] = followups
+                q_events.put(("final", buffered_final))
+            elif res.get("kind") in {"empty_workspace", "no_valid_invoices", "indexing", "error"}:
                 q_events.put((
                     "final",
                     {
@@ -520,6 +656,8 @@ def chat_with_invoices_stream(
                         "total": res.get("total"),
                         "error_code": res.get("error_code"),
                         "total_ms": res.get("total_ms"),
+                        "conversation_id": cid,
+                        "suggestions": followups,
                     },
                 ))
         except ValueError as ve:

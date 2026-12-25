@@ -934,6 +934,156 @@ class FilesBlobStore:
                     p.unlink(missing_ok=True)
 
 
+class FilesMemoryRepo:
+    def _path(self, workspace_id: str) -> Path:
+        return _ws_dirs(workspace_id)["meta"] / "usage_memory.json"
+
+    def _load(self, workspace_id: str) -> dict[str, Any]:
+        p = self._path(workspace_id)
+        if not p.exists():
+            return {"personalization_enabled": True, "ask_events": [], "visit_snapshots": []}
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    def _save(self, workspace_id: str, data: dict[str, Any]) -> None:
+        p = self._path(workspace_id)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data), encoding="utf-8")
+
+    def record_ask_event(
+        self,
+        workspace_id: str,
+        conversation_id: Optional[str],
+        intent_key: str,
+        params: dict[str, Any],
+        data_version: str,
+    ) -> None:
+        with _LOCK:
+            data = self._load(workspace_id)
+            if not data.get("personalization_enabled", True):
+                return
+            events: list[dict[str, Any]] = data.get("ask_events") or []
+            norm_params = params or {}
+            # Dedupe by (conversation_id, intent_key, params, data_version)
+            for ev in events:
+                if (
+                    ev.get("conversation_id") == conversation_id
+                    and ev.get("intent_key") == intent_key
+                    and (ev.get("params") or {}) == norm_params
+                    and ev.get("data_version") == data_version
+                ):
+                    ev["asked_at"] = _now_iso()
+                    self._save(workspace_id, data)
+                    return
+            events.append({
+                "id": str(uuid.uuid4()),
+                "conversation_id": conversation_id,
+                "intent_key": intent_key,
+                "params": norm_params,
+                "data_version": data_version,
+                "asked_at": _now_iso(),
+            })
+            data["ask_events"] = events[-500:]
+            self._save(workspace_id, data)
+
+    def list_ask_events(self, workspace_id: str, limit: int = 200) -> list[dict[str, Any]]:
+        with _LOCK:
+            events = list(self._load(workspace_id).get("ask_events") or [])
+            events.sort(key=lambda e: e.get("asked_at", ""), reverse=True)
+            return events[:limit]
+
+    def record_visit_snapshot(
+        self,
+        workspace_id: str,
+        data_version: str,
+        invoice_count: int,
+        needs_review_count: int,
+        mismatch_count: int,
+    ) -> dict[str, Any]:
+        with _LOCK:
+            data = self._load(workspace_id)
+            if not data.get("personalization_enabled", True):
+                return {}
+            snaps: list[dict[str, Any]] = data.get("visit_snapshots") or []
+            snap = {
+                "id": str(uuid.uuid4()),
+                "taken_at": _now_iso(),
+                "data_version": data_version,
+                "invoice_count": int(invoice_count),
+                "needs_review_count": int(needs_review_count),
+                "mismatch_count": int(mismatch_count),
+            }
+            snaps.append(snap)
+            data["visit_snapshots"] = snaps[-50:]
+            self._save(workspace_id, data)
+            return snap
+
+    def get_latest_snapshot(self, workspace_id: str) -> Optional[dict[str, Any]]:
+        with _LOCK:
+            snaps = list(self._load(workspace_id).get("visit_snapshots") or [])
+            return snaps[-1] if snaps else None
+
+    def get_personalization_enabled(self, workspace_id: str) -> bool:
+        with _LOCK:
+            return bool(self._load(workspace_id).get("personalization_enabled", True))
+
+    def set_personalization_enabled(self, workspace_id: str, enabled: bool) -> bool:
+        with _LOCK:
+            data = self._load(workspace_id)
+            data["personalization_enabled"] = bool(enabled)
+            self._save(workspace_id, data)
+            return bool(enabled)
+
+    def clear_memory(self, workspace_id: str) -> None:
+        with _LOCK:
+            data = self._load(workspace_id)
+            data["ask_events"] = []
+            data["visit_snapshots"] = []
+            self._save(workspace_id, data)
+
+    def get_memory_summary(self, workspace_id: str) -> dict[str, Any]:
+        with _LOCK:
+            data = self._load(workspace_id)
+            return _summarize_usage_memory(
+                list(data.get("ask_events") or []),
+                list(data.get("visit_snapshots") or []),
+                bool(data.get("personalization_enabled", True)),
+            )
+
+
+def _summarize_usage_memory(
+    events: list[dict[str, Any]],
+    snaps: list[dict[str, Any]],
+    personalization_enabled: bool,
+) -> dict[str, Any]:
+    intent_counts: dict[str, int] = {}
+    vendor_counts: dict[str, int] = {}
+    category_counts: dict[str, int] = {}
+    for ev in events:
+        ik = str(ev.get("intent_key") or "")
+        if ik:
+            intent_counts[ik] = intent_counts.get(ik, 0) + 1
+        p = ev.get("params") or {}
+        if p.get("vendor"):
+            v = str(p["vendor"])
+            vendor_counts[v] = vendor_counts.get(v, 0) + 1
+        if p.get("gl_category"):
+            c = str(p["gl_category"])
+            category_counts[c] = category_counts.get(c, 0) + 1
+
+    top_intents = sorted(intent_counts.items(), key=lambda x: x[1], reverse=True)[:5]
+    top_vendors = sorted(vendor_counts.items(), key=lambda x: x[1], reverse=True)[:5]
+    top_categories = sorted(category_counts.items(), key=lambda x: x[1], reverse=True)[:5]
+    last_visit = snaps[-1]["taken_at"] if snaps else (events[0].get("asked_at") if events else None)
+    return {
+        "personalization_enabled": personalization_enabled,
+        "top_intents": [{"intent": k, "count": v} for k, v in top_intents],
+        "frequent_vendors": [{"vendor": k, "count": v} for k, v in top_vendors],
+        "frequent_categories": [{"category": k, "count": v} for k, v in top_categories],
+        "last_visit_at": last_visit,
+        "event_count": len(events),
+    }
+
+
 def build_files_repos() -> RepoBundle:
     return RepoBundle(
         workspaces=FilesWorkspaceRepo(),
@@ -942,6 +1092,7 @@ def build_files_repos() -> RepoBundle:
         conversations=FilesConversationRepo(),
         chat=FilesChatRepo(),
         answer_cache=FilesAnswerCacheRepo(),
+        memory=FilesMemoryRepo(),
         audit=FilesAuditRepo(),
         jobs=FilesJobRepo(),
         usage=FilesUsageRepo(),
