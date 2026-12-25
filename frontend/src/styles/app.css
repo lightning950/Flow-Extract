@@ -3298,3 +3298,71 @@ kbd {
   color: var(--text-3);
   margin: 4px 0 0;
 }
+
+.ask-invoice-card {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ask-invoice-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ask-invoice-card-num {
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.ask-invoice-card-cat {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-3);
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+}
+
+.ask-invoice-card-vendor {
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ask-invoice-card-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.ask-invoice-card-lbl {
+  display: block;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.ask-invoice-card-val {
+  display: block;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--text-1);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ask-invoice-card-total {
+  font-weight: 600;
+}

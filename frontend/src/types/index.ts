@@ -217,6 +217,28 @@ export interface ChatOutcome {
   kind?: string;
 }
 
+export interface InvoiceCardData {
+  doc_id: string;
+  invoice_number?: string | null;
+  vendor?: string | null;
+  date?: string | null;
+  gl_category?: string | null;
+  currency?: string;
+  subtotal?: number | null;
+  discount?: number | null;
+  cgst?: number | null;
+  sgst?: number | null;
+  igst?: number | null;
+  tax_total?: number | null;
+  rounding_or_fees?: number | null;
+  total?: number | null;
+  vendor_gstin?: string | null;
+  buyer_gstin?: string | null;
+  status?: string;
+  needs_review?: boolean;
+  rejected?: boolean;
+}
+
 export interface ChatResponse {
   kind?: ChatResponseKind;
   answer: string;
@@ -225,6 +247,7 @@ export interface ChatResponse {
   rows?: ChatRow[];
   rows_totals?: ChatRowsTotals | null;
   report?: Record<string, any> | null;
+  invoice_card?: InvoiceCardData | null;
   outcome?: ChatOutcome | null;
   complete?: boolean;
   total_ms?: number;
@@ -295,6 +318,7 @@ export interface ChatMessage {
   rows?: ChatRow[];
   rowsTotals?: ChatRowsTotals | null;
   report?: Record<string, any> | null;
+  invoiceCard?: InvoiceCardData | null;
   error?: boolean;
   complete?: boolean;
   totalMs?: number;

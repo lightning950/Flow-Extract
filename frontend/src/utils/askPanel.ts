@@ -104,8 +104,8 @@ export function getVisibleChatRows(
   };
 }
 
-export function shouldShowSourcesRow(msg: Pick<ChatMessage, 'sources' | 'rows' | 'report'>): boolean {
-  if (msg.report) return false;
+export function shouldShowSourcesRow(msg: Pick<ChatMessage, 'sources' | 'rows' | 'report' | 'invoiceCard'>): boolean {
+  if (msg.report || msg.invoiceCard) return false;
   const hasTable = Boolean(msg.rows && msg.rows.length > 0);
   if (hasTable) return false;
   return Boolean(msg.sources && msg.sources.length > 0);
@@ -159,6 +159,7 @@ export function resolvePendingChatMessage(
           rows: !isErr && isComplete && kind === 'answer' && !res.report ? res.rows : [],
           rowsTotals: !isErr && isComplete && kind === 'answer' && !res.report ? (res.rows_totals ?? null) : null,
           report: !isErr && isComplete && kind === 'answer' ? (res.report ?? null) : null,
+          invoiceCard: !isErr && isComplete && kind === 'answer' ? (res.invoice_card ?? null) : null,
           error: isErr,
           complete: isComplete,
           totalMs: res.total_ms,

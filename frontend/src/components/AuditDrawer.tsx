@@ -485,6 +485,7 @@ export const AuditDrawer: React.FC<AuditDrawerProps> = ({
       <AskPanel
         isActive={tab === 'ask'}
         onSelectDocId={(docId) => onSelectDocId?.(docId)}
+        focusDocId={invoice?.document_id ?? null}
         workspaceMeta={askWorkspaceMeta}
         onRequestImport={onRequestImport}
         onShowQueueTab={onShowQueueTab}

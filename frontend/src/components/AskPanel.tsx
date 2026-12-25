@@ -6,6 +6,7 @@ import type {
   ChatRow,
   ChatRowsTotals,
   ConversationSummary,
+  InvoiceCardData,
   SuggestionChip,
   SuggestionsPayload,
   UsageMemorySummary,
@@ -64,11 +65,58 @@ export interface AskWorkspaceMeta {
 interface AskPanelProps {
   isActive: boolean;
   onSelectDocId: (docId: string) => void;
+  focusDocId?: string | null;
   workspaceMeta?: AskWorkspaceMeta;
   onRequestImport?: () => void;
   onShowQueueTab?: (tab: 'REJECTED' | 'NEEDS_REVIEW') => void;
   onAnswerArrived?: () => void;
 }
+
+const ChatInvoiceCard: React.FC<{
+  card: InvoiceCardData;
+  onSelectDocId: (docId: string) => void;
+}> = ({ card, onSelectDocId }) => {
+  const cur = card.currency || 'INR';
+  return (
+    <div className="ask-invoice-card">
+      <div className="ask-invoice-card-head">
+        <button
+          type="button"
+          className="chat-doc-link"
+          onClick={() => onSelectDocId(card.doc_id)}
+        >
+          {card.doc_id}
+        </button>
+        <span className="ask-invoice-card-num">{card.invoice_number || '—'}</span>
+        {card.gl_category && <span className="ask-invoice-card-cat">{card.gl_category}</span>}
+      </div>
+      <div className="ask-invoice-card-vendor" title={card.vendor || ''}>
+        {card.vendor || 'Unknown vendor'}
+        {card.date ? ` · ${formatDisplayDate(card.date)}` : ''}
+      </div>
+      <div className="ask-invoice-card-grid">
+        <div>
+          <span className="ask-invoice-card-lbl">Subtotal</span>
+          <span className="ask-invoice-card-val">
+            {card.subtotal != null ? formatMoney(card.subtotal, cur) : '—'}
+          </span>
+        </div>
+        <div>
+          <span className="ask-invoice-card-lbl">Tax</span>
+          <span className="ask-invoice-card-val">
+            {card.tax_total != null ? formatMoney(card.tax_total, cur) : '—'}
+          </span>
+        </div>
+        <div>
+          <span className="ask-invoice-card-lbl">Total</span>
+          <span className="ask-invoice-card-val ask-invoice-card-total">
+            {card.total != null ? formatMoney(card.total, cur) : '—'}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+};
 
 const ChatRowsTable: React.FC<{
   rows: ChatRow[];
@@ -216,6 +264,7 @@ function mapServerMessages(
 export const AskPanel: React.FC<AskPanelProps> = ({
   isActive,
   onSelectDocId,
+  focusDocId,
   workspaceMeta,
   onRequestImport,
   onShowQueueTab,
@@ -539,6 +588,7 @@ export const AskPanel: React.FC<AskPanelProps> = ({
                       rows: dataPayload.report ? [] : (dataPayload.rows || []),
                       rowsTotals: dataPayload.report ? null : (dataPayload.rows_totals ?? null),
                       report: dataPayload.report ?? null,
+                      invoiceCard: dataPayload.invoice_card ?? m.invoiceCard ?? null,
                     }
                   : m
               ),
@@ -555,7 +605,8 @@ export const AskPanel: React.FC<AskPanelProps> = ({
           },
         },
         controller.signal,
-        targetConvId.startsWith('__') ? undefined : targetConvId
+        targetConvId.startsWith('__') ? undefined : targetConvId,
+        focusDocId
       );
       if (!isLatestForConv()) return;
 
@@ -1290,6 +1341,10 @@ export const AskPanel: React.FC<AskPanelProps> = ({
                       Import Invoice
                     </button>
                   </div>
+                )}
+
+                {msg.role === 'assistant' && msg.invoiceCard && (
+                  <ChatInvoiceCard card={msg.invoiceCard} onSelectDocId={onSelectDocId} />
                 )}
 
                 {msg.role === 'assistant' && msg.report && (

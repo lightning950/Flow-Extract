@@ -572,6 +572,84 @@ def find_text_exact(term: str) -> dict[str, Any]:
     return {"term": term, "count": len(matches), "doc_ids": [m["document_id"] for m in matches], "matches": matches}
 
 
+def get_invoice_detail(doc_id: Optional[str] = None) -> dict[str, Any]:
+    """
+    Return complete structured details for a single invoice by Document ID (e.g. DOC-0001),
+    invoice_id, or invoice_number. If doc_id is omitted and only 1 invoice exists, returns that invoice.
+    """
+    all_results = _load_results_ws()
+    if not all_results:
+        return {"found": False, "error": "No invoices are loaded in this workspace."}
+
+    target = (doc_id or "").strip().lower()
+    matched = None
+    if not target:
+        valid = filter_valid_results(all_results)
+        if len(valid) == 1:
+            matched = valid[0]
+        elif len(all_results) == 1:
+            matched = all_results[0]
+        else:
+            return {"found": False, "error": "Multiple invoices exist; specify a Document ID (e.g. DOC-0001)."}
+    else:
+        for sp, jp, res in all_results:
+            did = _doc_id_for(jp, res).lower()
+            inv_num = (res.invoice.invoice_number or "").strip().lower()
+            if target in {did, jp.stem.lower(), inv_num}:
+                matched = (sp, jp, res)
+                break
+
+    if matched is None:
+        return {"found": False, "error": f"Invoice '{doc_id}' was not found."}
+
+    _, jp, res = matched
+    inv = res.invoice
+    did = _doc_id_for(jp, res)
+    d = inv.invoice_date
+    date_str = d.isoformat() if hasattr(d, "isoformat") else (str(d) if d else "")
+    is_rejected = bool(getattr(res, "rejected", False))
+    status = "Rejected" if is_rejected else ("Needs Review" if res.needs_review else ("Human Corrected" if res.human_reviewed else "Auto-Approved"))
+
+    return {
+        "found": True,
+        "document_id": did,
+        "doc_id": did,
+        "invoice_id": jp.stem,
+        "invoice_number": inv.invoice_number or "",
+        "vendor": inv.vendor_name or "Unknown Vendor",
+        "date": date_str,
+        "gl_category": getattr(inv, "gl_category", None) or "Other",
+        "currency": (inv.currency or "INR").upper(),
+        "subtotal": round(inv.subtotal or 0.0, 2),
+        "discount": round(getattr(inv, "discount", 0.0) or 0.0, 2),
+        "cgst": round(inv.cgst or 0.0, 2),
+        "sgst": round(inv.sgst or 0.0, 2),
+        "igst": round(inv.igst or 0.0, 2),
+        "tax_total": round(inv.tax or 0.0, 2),
+        "rounding_or_fees": round(getattr(inv, "rounding_or_fees", 0.0) or 0.0, 2),
+        "total": round(inv.total or 0.0, 2) if inv.total is not None else 0.0,
+        "vendor_gstin": getattr(inv, "vendor_gstin", None) or "",
+        "buyer_gstin": getattr(inv, "buyer_gstin", None) or getattr(inv, "customer_gstin", None) or "",
+        "place_of_supply": getattr(inv, "place_of_supply", None) or "",
+        "gst_check": compute_gst_check(inv),
+        "status": status,
+        "needs_review": bool(res.needs_review),
+        "rejected": is_rejected,
+        "rejection_reason": getattr(res, "rejection_reason", None) or "",
+        "validation_issues": [i.message for i in (res.validation_issues or [])],
+        "line_items": [
+            {
+                "description": li.description,
+                "quantity": li.quantity,
+                "unit_price": li.unit_price,
+                "tax_amount": getattr(li, "tax_amount", None),
+                "total": li.total,
+            }
+            for li in (inv.line_items or [])[:25]
+        ],
+    }
+
+
 def search_invoice_text(query: str, k: int = DEFAULT_SEARCH_K) -> dict[str, Any]:
     """
     Search raw invoice text chunks for open-ended content questions (payment terms, late fees, etc.).

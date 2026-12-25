@@ -213,6 +213,7 @@ class ChatRequest(BaseModel):
     message: str
     history: Optional[list[dict[str, Any]]] = None
     conversation_id: Optional[str] = None
+    focus_doc_id: Optional[str] = None
 
 
 class ConversationRenameRequest(BaseModel):
@@ -513,7 +514,8 @@ def _persist_chat_turn(
                 )
         except Exception:
             pass
-    repos.memory.record_ask_event(workspace_id, cid, intent_key, params, data_ver)
+    if not res.get("grounding_failed"):
+        repos.memory.record_ask_event(workspace_id, cid, intent_key, params, data_ver)
 
     outcome_for_sugg = dict(res.get("outcome") or {})
     if intent_key in {"spend_summary", "audit"} and not outcome_for_sugg.get("kind"):
@@ -564,7 +566,12 @@ def chat_with_invoices(
             "complete": False,
         }
     try:
-        res = invoice_chat.ask_invoices(body.message, history=body.history, workspace_id=workspace_id)
+        res = invoice_chat.ask_invoices(
+            body.message,
+            history=body.history,
+            workspace_id=workspace_id,
+            focus_doc_id=body.focus_doc_id,
+        )
         repos.usage.increment(day, f"ws:{workspace_id}", "chat", 1)
         if res.get("kind") in {"answer", "greeting", "off_topic", "no_results"}:
             cid, followups = _persist_chat_turn(workspace_id, body.conversation_id, body.message, res)
@@ -628,7 +635,11 @@ def chat_with_invoices_stream(
     def _worker() -> None:
         try:
             res = invoice_chat.ask_invoices(
-                body.message, history=body.history, on_event=_emit, workspace_id=workspace_id
+                body.message,
+                history=body.history,
+                on_event=_emit,
+                workspace_id=workspace_id,
+                focus_doc_id=body.focus_doc_id,
             )
             repos.usage.increment(day, f"ws:{workspace_id}", "chat", 1)
             cid = body.conversation_id

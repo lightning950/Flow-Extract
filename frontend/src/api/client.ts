@@ -136,11 +136,12 @@ export const uploadInvoiceFile = async (file: File): Promise<InvoiceDetailRespon
 export const askInvoices = async (
   message: string,
   history: Array<{ role: string; content: string }> = [],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  focusDocId?: string | null
 ): Promise<ChatResponse> => {
   const { data } = await api.post<ChatResponse>(
     '/chat',
-    { message, history },
+    { message, history, focus_doc_id: focusDocId || undefined },
     { timeout: 60000, signal }
   );
   return data;
@@ -152,6 +153,7 @@ export interface ChatStreamCallbacks {
     rows?: ChatResponse['rows'];
     rows_totals?: ChatResponse['rows_totals'];
     report?: ChatResponse['report'];
+    invoice_card?: ChatResponse['invoice_card'];
   }) => void;
   onDelta?: (text: string) => void;
 }
@@ -161,7 +163,8 @@ export const askInvoicesStream = async (
   history: Array<{ role: string; content: string; tool_calls?: any[]; sources?: string[] }> = [],
   callbacks: ChatStreamCallbacks = {},
   signal?: AbortSignal,
-  conversationId?: string | null
+  conversationId?: string | null,
+  focusDocId?: string | null
 ): Promise<ChatResponse> => {
   const resp = await fetch('/api/chat/stream', {
     method: 'POST',
@@ -170,6 +173,7 @@ export const askInvoicesStream = async (
       message,
       history,
       conversation_id: conversationId || undefined,
+      focus_doc_id: focusDocId || undefined,
     }),
     signal,
   });
@@ -184,6 +188,7 @@ export const askInvoicesStream = async (
   let streamedRows: ChatResponse['rows'] = [];
   let streamedTotals: ChatResponse['rows_totals'] = null;
   let streamedReport: ChatResponse['report'] = null;
+  let streamedInvoiceCard: ChatResponse['invoice_card'] = null;
   let finalEvent: any = null;
 
   const processBlock = (block: string) => {
@@ -202,10 +207,12 @@ export const askInvoicesStream = async (
       streamedRows = payload.rows || [];
       streamedTotals = payload.rows_totals ?? null;
       streamedReport = payload.report ?? null;
+      streamedInvoiceCard = payload.invoice_card ?? null;
       callbacks.onData?.({
         rows: streamedRows,
         rows_totals: streamedTotals,
         report: streamedReport,
+        invoice_card: streamedInvoiceCard,
       });
     } else if (evType === 'delta') {
       const txt = payload.text || '';
@@ -238,6 +245,7 @@ export const askInvoicesStream = async (
     rows: streamedRows,
     rows_totals: streamedTotals,
     report: streamedReport,
+    invoice_card: streamedInvoiceCard,
     outcome: finalEvent?.outcome ?? null,
     complete: finalEvent?.complete ?? true,
     total_ms: finalEvent?.total_ms,
