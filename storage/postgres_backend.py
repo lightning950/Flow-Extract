@@ -13,6 +13,7 @@ import uuid
 
 from migrations.runner import apply_migrations
 from storage.ports import (
+    ConversationRecord,
     InvoiceRecord,
     JobRecord,
     RepoBundle,
@@ -374,53 +375,354 @@ class PostgresChunkRepo:
                 )
 
 
-class PostgresChatRepo:
+MAX_CONVERSATIONS_PER_WORKSPACE = 30
+MAX_MESSAGES_PER_CHAT = 200
+MAX_CACHE_ROWS_PER_WORKSPACE = 200
+
+
+class PostgresConversationRepo:
     def __init__(self, pm: PostgresPoolManager) -> None:
         self.pm = pm
 
-    def append_message(self, workspace_id: str, msg: dict[str, Any]) -> dict[str, Any]:
-        mid = msg.get("id") or str(uuid.uuid4())
+    def _row_to_rec(self, r: tuple[Any, ...]) -> ConversationRecord:
+        return ConversationRecord(
+            id=r[0],
+            workspace_id=r[1],
+            title=r[2],
+            title_source=r[3],
+            created_at=str(r[4]),
+            updated_at=str(r[5]),
+            deleted_at=str(r[6]) if r[6] else None,
+            message_count=int(r[7] or 0),
+            preview=(str(r[8] or "").strip().replace("\n", " "))[:60],
+        )
+
+    def _select_sql(self, where_clause: str) -> str:
+        return f"""
+            SELECT
+                c.id, c.workspace_id, c.title, c.title_source,
+                c.created_at::text, c.updated_at::text, c.deleted_at::text,
+                (SELECT COUNT(*) FROM chat_messages m WHERE m.workspace_id = c.workspace_id AND m.conversation_id = c.id) AS msg_count,
+                (SELECT m.content FROM chat_messages m WHERE m.workspace_id = c.workspace_id AND m.conversation_id = c.id ORDER BY m.created_at DESC LIMIT 1) AS preview
+            FROM conversations c
+            {where_clause}
+        """
+
+    def list_conversations(self, workspace_id: str) -> list[ConversationRecord]:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    self._select_sql("WHERE c.workspace_id = %s AND c.deleted_at IS NULL ORDER BY c.updated_at DESC"),
+                    (workspace_id,),
+                )
+                return [self._row_to_rec(r) for r in cur.fetchall()]
+
+    def get(self, workspace_id: str, conversation_id: str) -> Optional[ConversationRecord]:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    self._select_sql("WHERE c.workspace_id = %s AND c.id = %s AND c.deleted_at IS NULL"),
+                    (workspace_id, conversation_id),
+                )
+                row = cur.fetchone()
+                return self._row_to_rec(row) if row else None
+
+    def get_active(self, workspace_id: str) -> Optional[ConversationRecord]:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    self._select_sql("WHERE c.workspace_id = %s AND c.deleted_at IS NULL ORDER BY c.updated_at DESC LIMIT 1"),
+                    (workspace_id,),
+                )
+                row = cur.fetchone()
+                return self._row_to_rec(row) if row else None
+
+    def create_or_reuse_empty(self, workspace_id: str, title: str = "New chat") -> tuple[ConversationRecord, Optional[str]]:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    self._select_sql("WHERE c.workspace_id = %s AND c.deleted_at IS NULL ORDER BY c.updated_at DESC"),
+                    (workspace_id,),
+                )
+                active = [self._row_to_rec(r) for r in cur.fetchall()]
+                if active and active[0].message_count == 0:
+                    return active[0], None
+
+                evicted_title: Optional[str] = None
+                if len(active) >= MAX_CONVERSATIONS_PER_WORKSPACE:
+                    oldest = active[-1]
+                    evicted_title = oldest.title
+                    cur.execute("DELETE FROM chat_messages WHERE workspace_id = %s AND conversation_id = %s", (workspace_id, oldest.id))
+                    cur.execute("DELETE FROM conversations WHERE workspace_id = %s AND id = %s", (workspace_id, oldest.id))
+
+                cid = f"conv_{uuid.uuid4().hex[:12]}"
+                cur.execute(
+                    """
+                    INSERT INTO conversations (id, workspace_id, title, title_source)
+                    VALUES (%s, %s, %s, 'auto')
+                    RETURNING id, workspace_id, title, title_source, created_at::text, updated_at::text, deleted_at::text
+                    """,
+                    (cid, workspace_id, title),
+                )
+                r = cur.fetchone()
+                return ConversationRecord(
+                    id=r[0],
+                    workspace_id=r[1],
+                    title=r[2],
+                    title_source=r[3],
+                    created_at=r[4],
+                    updated_at=r[5],
+                    deleted_at=r[6],
+                    message_count=0,
+                    preview="",
+                ), evicted_title
+
+    def rename(self, workspace_id: str, conversation_id: str, title: str, title_source: str = "user") -> Optional[ConversationRecord]:
+        clean = (title or "New chat").strip()[:120] or "New chat"
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                if title_source == "auto":
+                    cur.execute(
+                        "UPDATE conversations SET title = %s WHERE workspace_id = %s AND id = %s AND deleted_at IS NULL AND title_source = 'auto'",
+                        (clean, workspace_id, conversation_id),
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE conversations SET title = %s, title_source = 'user' WHERE workspace_id = %s AND id = %s AND deleted_at IS NULL",
+                        (clean, workspace_id, conversation_id),
+                    )
+                cur.execute(
+                    self._select_sql("WHERE c.workspace_id = %s AND c.id = %s AND c.deleted_at IS NULL"),
+                    (workspace_id, conversation_id),
+                )
+                row = cur.fetchone()
+                return self._row_to_rec(row) if row else None
+
+    def soft_delete(self, workspace_id: str, conversation_id: str) -> bool:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE conversations SET deleted_at = NOW() WHERE workspace_id = %s AND id = %s AND deleted_at IS NULL",
+                    (workspace_id, conversation_id),
+                )
+                return cur.rowcount > 0
+
+    def restore(self, workspace_id: str, conversation_id: str) -> Optional[ConversationRecord]:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE conversations SET deleted_at = NULL, updated_at = NOW() WHERE workspace_id = %s AND id = %s",
+                    (workspace_id, conversation_id),
+                )
+                cur.execute(
+                    self._select_sql("WHERE c.workspace_id = %s AND c.id = %s AND c.deleted_at IS NULL"),
+                    (workspace_id, conversation_id),
+                )
+                row = cur.fetchone()
+                return self._row_to_rec(row) if row else None
+
+    def touch(self, workspace_id: str, conversation_id: str) -> None:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE conversations SET updated_at = NOW() WHERE workspace_id = %s AND id = %s",
+                    (workspace_id, conversation_id),
+                )
+
+    def purge_deleted(self, older_than_seconds: int = 30) -> int:
+        with self.pm.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM conversations WHERE deleted_at IS NOT NULL AND deleted_at < NOW() - (%s || ' seconds')::interval",
+                    (int(older_than_seconds),),
+                )
+                cnt = cur.rowcount
+            conn.commit()
+            return cnt
+
+
+class PostgresAnswerCacheRepo:
+    def __init__(self, pm: PostgresPoolManager) -> None:
+        self.pm = pm
+
+    def get(self, workspace_id: str, key_hash: str, data_version: str) -> Optional[dict[str, Any]]:
         with self.pm.tenant_tx(workspace_id) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO chat_messages (id, workspace_id, role, content, payload)
-                    VALUES (%s, %s, %s, %s, %s::jsonb)
+                    SELECT response, data_version, (created_at > NOW() - INTERVAL '7 days') AS valid_ttl
+                    FROM answer_cache
+                    WHERE workspace_id = %s AND key_hash = %s
+                    """,
+                    (workspace_id, key_hash),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return None
+                resp, stored_ver, valid_ttl = row
+                if stored_ver != data_version or not valid_ttl:
+                    cur.execute(
+                        "DELETE FROM answer_cache WHERE workspace_id = %s AND key_hash = %s",
+                        (workspace_id, key_hash),
+                    )
+                    return None
+                cur.execute(
+                    """
+                    UPDATE answer_cache
+                    SET hits = hits + 1, last_hit_at = NOW()
+                    WHERE workspace_id = %s AND key_hash = %s
+                    """,
+                    (workspace_id, key_hash),
+                )
+                return dict(resp) if isinstance(resp, dict) else resp
+
+    def put(
+        self,
+        workspace_id: str,
+        key_hash: str,
+        data_version: str,
+        response: dict[str, Any],
+        max_rows: int = MAX_CACHE_ROWS_PER_WORKSPACE,
+    ) -> None:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO answer_cache (workspace_id, key_hash, data_version, response, hits, created_at, last_hit_at)
+                    VALUES (%s, %s, %s, %s::jsonb, 1, NOW(), NOW())
+                    ON CONFLICT (workspace_id, key_hash) DO UPDATE
+                    SET data_version = EXCLUDED.data_version,
+                        response = EXCLUDED.response,
+                        hits = 1,
+                        created_at = NOW(),
+                        last_hit_at = NOW()
+                    """,
+                    (workspace_id, key_hash, data_version, json.dumps(response)),
+                )
+                cur.execute(
+                    """
+                    DELETE FROM answer_cache
+                    WHERE workspace_id = %s
+                      AND key_hash IN (
+                        SELECT key_hash FROM answer_cache
+                        WHERE workspace_id = %s
+                        ORDER BY last_hit_at DESC
+                        OFFSET %s
+                      )
+                    """,
+                    (workspace_id, workspace_id, int(max_rows)),
+                )
+
+    def invalidate_workspace(self, workspace_id: str) -> None:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM answer_cache WHERE workspace_id = %s", (workspace_id,))
+
+
+class PostgresChatRepo:
+    def __init__(self, pm: PostgresPoolManager) -> None:
+        self.pm = pm
+
+    def append_message(
+        self, workspace_id: str, msg: dict[str, Any], conversation_id: Optional[str] = None
+    ) -> dict[str, Any]:
+        mid = msg.get("id") or str(uuid.uuid4())
+        cid = conversation_id or msg.get("conversation_id")
+        if not cid:
+            conv_repo = PostgresConversationRepo(self.pm)
+            active = conv_repo.get_active(workspace_id)
+            if active is None:
+                active, _ = conv_repo.create_or_reuse_empty(workspace_id)
+            cid = active.id
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO chat_messages (id, workspace_id, conversation_id, role, content, payload)
+                    VALUES (%s, %s, %s, %s, %s, %s::jsonb)
                     RETURNING created_at::text
                     """,
-                    (mid, workspace_id, msg.get("role", "user"), msg.get("content", ""), json.dumps(msg.get("payload") or {})),
+                    (mid, workspace_id, cid, msg.get("role", "user"), msg.get("content", ""), json.dumps(msg.get("payload") or {})),
                 )
                 created_at = cur.fetchone()[0]
+                cur.execute(
+                    """
+                    DELETE FROM chat_messages
+                    WHERE workspace_id = %s AND conversation_id = %s
+                      AND id IN (
+                        SELECT id FROM chat_messages
+                        WHERE workspace_id = %s AND conversation_id = %s
+                        ORDER BY created_at DESC
+                        OFFSET %s
+                      )
+                    """,
+                    (workspace_id, cid, workspace_id, cid, MAX_MESSAGES_PER_CHAT),
+                )
+                cur.execute(
+                    "UPDATE conversations SET updated_at = NOW() WHERE workspace_id = %s AND id = %s",
+                    (workspace_id, cid),
+                )
             return {
                 "id": mid,
+                "conversation_id": cid,
                 "role": msg.get("role", "user"),
                 "content": msg.get("content", ""),
                 "payload": msg.get("payload") or {},
                 "created_at": created_at,
             }
 
-    def list_messages(self, workspace_id: str, limit: int = 100) -> list[dict[str, Any]]:
+    def list_messages(
+        self, workspace_id: str, limit: int = MAX_MESSAGES_PER_CHAT, conversation_id: Optional[str] = None
+    ) -> list[dict[str, Any]]:
+        cid = conversation_id
+        if cid is None:
+            active = PostgresConversationRepo(self.pm).get_active(workspace_id)
+            if active is None:
+                return []
+            cid = active.id
         with self.pm.tenant_tx(workspace_id) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT id, role, content, payload, created_at::text
+                    SELECT id, conversation_id, role, content, payload, created_at::text
                     FROM chat_messages
-                    WHERE workspace_id = %s
+                    WHERE workspace_id = %s AND conversation_id = %s
                     ORDER BY created_at ASC
                     LIMIT %s
                     """,
-                    (workspace_id, int(limit)),
+                    (workspace_id, cid, int(limit)),
                 )
                 return [
-                    {"id": r[0], "role": r[1], "content": r[2], "payload": r[3] or {}, "created_at": r[4]}
+                    {"id": r[0], "conversation_id": r[1], "role": r[2], "content": r[3], "payload": r[4] or {}, "created_at": r[5]}
                     for r in cur.fetchall()
                 ]
 
-    def clear(self, workspace_id: str) -> None:
+    def list_recent_user_questions(self, workspace_id: str, limit: int = 50) -> list[str]:
         with self.pm.tenant_tx(workspace_id) as conn:
             with conn.cursor() as cur:
-                cur.execute("DELETE FROM chat_messages WHERE workspace_id = %s", (workspace_id,))
+                cur.execute(
+                    """
+                    SELECT content FROM (
+                        SELECT content, created_at FROM chat_messages
+                        WHERE workspace_id = %s AND role = 'user' AND content <> ''
+                        ORDER BY created_at DESC
+                        LIMIT %s
+                    ) sub ORDER BY created_at ASC
+                    """,
+                    (workspace_id, int(limit)),
+                )
+                return [str(r[0]).strip() for r in cur.fetchall() if str(r[0]).strip()]
+
+    def clear(self, workspace_id: str, conversation_id: Optional[str] = None) -> None:
+        with self.pm.tenant_tx(workspace_id) as conn:
+            with conn.cursor() as cur:
+                if conversation_id is not None:
+                    cur.execute(
+                        "DELETE FROM chat_messages WHERE workspace_id = %s AND conversation_id = %s",
+                        (workspace_id, conversation_id),
+                    )
+                else:
+                    cur.execute("DELETE FROM chat_messages WHERE workspace_id = %s", (workspace_id,))
 
 
 class PostgresAuditRepo:
@@ -680,7 +982,9 @@ def build_postgres_repos(dsn: str) -> tuple[RepoBundle, PostgresPoolManager]:
         workspaces=PostgresWorkspaceRepo(pm),
         invoices=PostgresInvoiceRepo(pm),
         chunks=PostgresChunkRepo(pm),
+        conversations=PostgresConversationRepo(pm),
         chat=PostgresChatRepo(pm),
+        answer_cache=PostgresAnswerCacheRepo(pm),
         audit=PostgresAuditRepo(pm),
         jobs=PostgresJobRepo(pm),
         usage=PostgresUsageRepo(pm),

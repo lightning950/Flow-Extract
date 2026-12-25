@@ -1,4 +1,4 @@
-import type { ChatMessage, ChatResponse, ChatRow } from '../types';
+import type { ChatMessage, ChatResponse, ChatRow, ConversationSummary } from '../types';
 
 export type RightPanelTab = 'review' | 'activity' | 'ask';
 export type AskWorkspaceState = 'empty_workspace' | 'no_valid_invoices' | 'ready';
@@ -167,9 +167,127 @@ export function resolvePendingChatMessage(
           total: res.total,
           questionText: questionText ?? m.questionText,
           loaderStatus: isErr || !isComplete ? 'error' : kind === 'indexing' ? 'working' : 'done',
+          outcome: res.outcome ?? null,
         }
       : m
   );
+}
+
+const CHAT_STORAGE_PREFIX = 'flowextract_last_chat_';
+
+export function getConversationStorageKey(workspaceHash: string): string {
+  return `${CHAT_STORAGE_PREFIX}${workspaceHash || 'default'}`;
+}
+
+export function saveLastActiveChatToStorage(
+  workspaceHash: string,
+  conversationId: string | null,
+  messages: ChatMessage[]
+): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const compact = messages.slice(-60).map((m) => ({
+      id: m.id,
+      role: m.role,
+      content: m.content,
+      kind: m.kind,
+      sources: m.sources,
+      complete: m.complete,
+      error: m.error,
+      loaderStatus: m.loaderStatus === 'working' ? undefined : m.loaderStatus,
+      outcome: m.outcome ?? null,
+    }));
+    localStorage.setItem(
+      getConversationStorageKey(workspaceHash),
+      JSON.stringify({ conversationId, messages: compact })
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadLastActiveChatFromStorage(
+  workspaceHash: string
+): { conversationId: string | null; messages: ChatMessage[] } | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(getConversationStorageKey(workspaceHash));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.messages)) return null;
+    return {
+      conversationId: parsed.conversationId ?? null,
+      messages: parsed.messages as ChatMessage[],
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearAllChatStorage(): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(CHAT_STORAGE_PREFIX)) {
+        localStorage.removeItem(k);
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export interface GroupedConversations {
+  Today: ConversationSummary[];
+  Yesterday: ConversationSummary[];
+  Earlier: ConversationSummary[];
+}
+
+export function groupConversationsByRecency(
+  conversations: ConversationSummary[],
+  searchQuery = '',
+  nowDate = new Date()
+): GroupedConversations {
+  const q = searchQuery.trim().toLowerCase();
+  const filtered = q
+    ? conversations.filter(
+        (c) =>
+          c.title.toLowerCase().includes(q) ||
+          (c.preview && c.preview.toLowerCase().includes(q))
+      )
+    : conversations;
+
+  const startOfToday = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate()).getTime();
+  const startOfYesterday = startOfToday - 86400000;
+
+  const groups: GroupedConversations = { Today: [], Yesterday: [], Earlier: [] };
+  for (const c of filtered) {
+    const t = new Date(c.updated_at).getTime();
+    if (Number.isFinite(t) && t >= startOfToday) {
+      groups.Today.push(c);
+    } else if (Number.isFinite(t) && t >= startOfYesterday) {
+      groups.Yesterday.push(c);
+    } else {
+      groups.Earlier.push(c);
+    }
+  }
+  return groups;
+}
+
+export function nextConversationNavIndex(
+  currentIdx: number,
+  key: string,
+  total: number
+): number {
+  if (total <= 0) return -1;
+  if (key === 'ArrowDown') {
+    return currentIdx < 0 ? 0 : Math.min(total - 1, currentIdx + 1);
+  }
+  if (key === 'ArrowUp') {
+    return currentIdx <= 0 ? 0 : currentIdx - 1;
+  }
+  return currentIdx;
 }
 
 export function failPendingChatMessage(

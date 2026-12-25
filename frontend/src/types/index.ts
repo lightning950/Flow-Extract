@@ -232,6 +232,19 @@ export interface ChatResponse {
   done?: number;
   total?: number;
   error_code?: string;
+  used_context?: boolean;
+  cached?: boolean;
+  conversation_id?: string;
+}
+
+export interface ConversationSummary {
+  id: string;
+  title: string;
+  title_source: 'auto' | 'user';
+  created_at: string;
+  updated_at: string;
+  message_count: number;
+  preview: string;
 }
 
 export interface ChatMessage {
@@ -252,6 +265,7 @@ export interface ChatMessage {
   total?: number;
   questionText?: string;
   loaderStatus?: 'working' | 'done' | 'error';
+  outcome?: ChatOutcome | null;
 }
 
 export interface FilterState {

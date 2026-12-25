@@ -1,5 +1,5 @@
 import axios from 'axios';
-import type { KPIs, InvoiceSummaryItem, InvoiceDetailResponse, InvoiceData, AuditEvent, FieldConfidence, ConfidenceNote, ChatResponse } from '../types';
+import type { KPIs, InvoiceSummaryItem, InvoiceDetailResponse, InvoiceData, AuditEvent, FieldConfidence, ConfidenceNote, ChatResponse, ConversationSummary } from '../types';
 
 const api = axios.create({
   baseURL: '/api',
@@ -158,14 +158,19 @@ export interface ChatStreamCallbacks {
 
 export const askInvoicesStream = async (
   message: string,
-  history: Array<{ role: string; content: string }> = [],
+  history: Array<{ role: string; content: string; tool_calls?: any[]; sources?: string[] }> = [],
   callbacks: ChatStreamCallbacks = {},
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  conversationId?: string | null
 ): Promise<ChatResponse> => {
   const resp = await fetch('/api/chat/stream', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ message, history }),
+    body: JSON.stringify({
+      message,
+      history,
+      conversation_id: conversationId || undefined,
+    }),
     signal,
   });
   if (!resp.ok || !resp.body) {
@@ -240,6 +245,9 @@ export const askInvoicesStream = async (
     done: finalEvent?.done,
     total: finalEvent?.total,
     error_code: finalEvent?.error_code,
+    used_context: finalEvent?.used_context,
+    cached: finalEvent?.cached,
+    conversation_id: finalEvent?.conversation_id,
   };
 };
 
@@ -264,11 +272,84 @@ export const deleteWorkspace = async (): Promise<void> => {
   await api.delete('/workspace');
 };
 
-export const fetchChatHistory = async (): Promise<Array<{ id: string; role: 'user' | 'assistant'; content: string; payload?: any }>> => {
-  const { data } = await api.get<{ messages: Array<{ id: string; role: 'user' | 'assistant'; content: string; payload?: any }> }>('/chat/history');
-  return data.messages || [];
+export const fetchChatHistory = async (): Promise<{
+  workspace_hash?: string;
+  active_conversation_id?: string | null;
+  messages: Array<{ id: string; conversation_id?: string; role: 'user' | 'assistant'; content: string; payload?: any }>;
+}> => {
+  const { data } = await api.get<{
+    workspace_hash?: string;
+    active_conversation_id?: string | null;
+    messages: Array<{ id: string; conversation_id?: string; role: 'user' | 'assistant'; content: string; payload?: any }>;
+  }>('/chat/history');
+  return {
+    workspace_hash: data.workspace_hash,
+    active_conversation_id: data.active_conversation_id ?? null,
+    messages: data.messages || [],
+  };
 };
 
-export const clearChatHistory = async (): Promise<void> => {
-  await api.delete('/chat/history');
+export const clearChatHistory = async (conversationId?: string | null): Promise<void> => {
+  await api.delete('/chat/history', {
+    params: conversationId ? { conversation_id: conversationId } : undefined,
+  });
+};
+
+export const fetchConversations = async (): Promise<{
+  workspace_hash: string;
+  conversations: ConversationSummary[];
+  recent_questions: string[];
+}> => {
+  const { data } = await api.get<{
+    workspace_hash: string;
+    conversations: ConversationSummary[];
+    recent_questions: string[];
+  }>('/conversations');
+  return data;
+};
+
+export const createConversation = async (): Promise<{
+  conversation: ConversationSummary;
+  evicted_title?: string | null;
+}> => {
+  const { data } = await api.post<{
+    conversation: ConversationSummary;
+    evicted_title?: string | null;
+  }>('/conversations');
+  return data;
+};
+
+export const renameConversation = async (
+  conversationId: string,
+  title: string
+): Promise<ConversationSummary> => {
+  const { data } = await api.patch<{ conversation: ConversationSummary }>(
+    `/conversations/${conversationId}`,
+    { title }
+  );
+  return data.conversation;
+};
+
+export const deleteConversation = async (conversationId: string): Promise<void> => {
+  await api.delete(`/conversations/${conversationId}`);
+};
+
+export const restoreConversation = async (conversationId: string): Promise<ConversationSummary> => {
+  const { data } = await api.post<{ conversation: ConversationSummary }>(
+    `/conversations/${conversationId}/restore`
+  );
+  return data.conversation;
+};
+
+export const fetchConversationMessages = async (
+  conversationId: string
+): Promise<{
+  conversation: ConversationSummary;
+  messages: Array<{ id: string; conversation_id?: string; role: 'user' | 'assistant'; content: string; payload?: any }>;
+}> => {
+  const { data } = await api.get<{
+    conversation: ConversationSummary;
+    messages: Array<{ id: string; conversation_id?: string; role: 'user' | 'assistant'; content: string; payload?: any }>;
+  }>(`/conversations/${conversationId}/messages`);
+  return data;
 };

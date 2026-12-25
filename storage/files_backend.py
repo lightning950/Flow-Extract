@@ -22,6 +22,7 @@ from storage.ports import (
     BlobStore,
     ChatRepo,
     ChunkRepo,
+    ConversationRecord,
     InvoiceRecord,
     InvoiceRepo,
     JobRecord,
@@ -419,38 +420,319 @@ class FilesChunkRepo:
             self._save(workspace_id, items)
 
 
+MAX_CONVERSATIONS_PER_WORKSPACE = 30
+MAX_MESSAGES_PER_CHAT = 200
+MAX_CACHE_ROWS_PER_WORKSPACE = 200
+CACHE_TTL_DAYS = 7
+
+
+class FilesConversationRepo:
+    def _path(self, workspace_id: str) -> Path:
+        return _ws_dirs(workspace_id)["meta"] / "conversations.json"
+
+    def _msg_path(self, workspace_id: str) -> Path:
+        return _ws_dirs(workspace_id)["meta"] / "chat_history.jsonl"
+
+    def _load_convs(self, workspace_id: str) -> dict[str, dict[str, Any]]:
+        p = self._path(workspace_id)
+        if not p.exists():
+            return {}
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    def _save_convs(self, workspace_id: str, data: dict[str, dict[str, Any]]) -> None:
+        p = self._path(workspace_id)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    def _load_msgs(self, workspace_id: str) -> list[dict[str, Any]]:
+        mp = self._msg_path(workspace_id)
+        if not mp.exists():
+            return []
+        return [json.loads(ln) for ln in mp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+    def _migrate_legacy_if_needed(self, workspace_id: str, convs: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        msgs = self._load_msgs(workspace_id)
+        legacy = [m for m in msgs if not m.get("conversation_id")]
+        if legacy:
+            cid = f"conv_earlier_{hashlib.md5(workspace_id.encode('utf-8')).hexdigest()[:12]}"
+            if cid not in convs:
+                convs[cid] = {
+                    "id": cid,
+                    "workspace_id": workspace_id,
+                    "title": "Earlier chat",
+                    "title_source": "auto",
+                    "created_at": legacy[0].get("created_at") or _now_iso(),
+                    "updated_at": legacy[-1].get("created_at") or _now_iso(),
+                    "deleted_at": None,
+                }
+                self._save_convs(workspace_id, convs)
+            changed = False
+            for m in msgs:
+                if not m.get("conversation_id"):
+                    m["conversation_id"] = cid
+                    changed = True
+            if changed:
+                mp = self._msg_path(workspace_id)
+                mp.write_text("\n".join(json.dumps(m, ensure_ascii=False) for m in msgs) + "\n", encoding="utf-8")
+        return convs
+
+    def _to_record(self, raw: dict[str, Any], msgs: list[dict[str, Any]]) -> ConversationRecord:
+        cid = raw["id"]
+        c_msgs = [m for m in msgs if m.get("conversation_id") == cid]
+        preview = ""
+        for m in reversed(c_msgs):
+            txt = (m.get("content") or "").strip().replace("\n", " ")
+            if txt:
+                preview = txt[:60]
+                break
+        return ConversationRecord(
+            id=cid,
+            workspace_id=raw["workspace_id"],
+            title=raw.get("title", "New chat"),
+            title_source=raw.get("title_source", "auto"),
+            created_at=raw["created_at"],
+            updated_at=raw["updated_at"],
+            deleted_at=raw.get("deleted_at"),
+            message_count=len(c_msgs),
+            preview=preview,
+        )
+
+    def list_conversations(self, workspace_id: str) -> list[ConversationRecord]:
+        with _LOCK:
+            convs = self._migrate_legacy_if_needed(workspace_id, self._load_convs(workspace_id))
+            msgs = self._load_msgs(workspace_id)
+            active = [self._to_record(c, msgs) for c in convs.values() if not c.get("deleted_at")]
+            active.sort(key=lambda r: r.updated_at, reverse=True)
+            return active
+
+    def get(self, workspace_id: str, conversation_id: str) -> Optional[ConversationRecord]:
+        with _LOCK:
+            convs = self._migrate_legacy_if_needed(workspace_id, self._load_convs(workspace_id))
+            c = convs.get(conversation_id)
+            if not c or c.get("deleted_at"):
+                return None
+            return self._to_record(c, self._load_msgs(workspace_id))
+
+    def get_active(self, workspace_id: str) -> Optional[ConversationRecord]:
+        items = self.list_conversations(workspace_id)
+        return items[0] if items else None
+
+    def create_or_reuse_empty(self, workspace_id: str, title: str = "New chat") -> tuple[ConversationRecord, Optional[str]]:
+        with _LOCK:
+            convs = self._migrate_legacy_if_needed(workspace_id, self._load_convs(workspace_id))
+            msgs = self._load_msgs(workspace_id)
+            active = [self._to_record(c, msgs) for c in convs.values() if not c.get("deleted_at")]
+            active.sort(key=lambda r: r.updated_at, reverse=True)
+            if active and active[0].message_count == 0:
+                return active[0], None
+
+            evicted_title: Optional[str] = None
+            if len(active) >= MAX_CONVERSATIONS_PER_WORKSPACE:
+                # Remove oldest non-active conversation
+                oldest = active[-1]
+                evicted_title = oldest.title
+                convs.pop(oldest.id, None)
+                remaining_msgs = [m for m in msgs if m.get("conversation_id") != oldest.id]
+                mp = self._msg_path(workspace_id)
+                if mp.exists():
+                    mp.write_text(
+                        ("\n".join(json.dumps(m, ensure_ascii=False) for m in remaining_msgs) + "\n") if remaining_msgs else "",
+                        encoding="utf-8",
+                    )
+
+            now = _now_iso()
+            cid = f"conv_{uuid.uuid4().hex[:12]}"
+            convs[cid] = {
+                "id": cid,
+                "workspace_id": workspace_id,
+                "title": title,
+                "title_source": "auto",
+                "created_at": now,
+                "updated_at": now,
+                "deleted_at": None,
+            }
+            self._save_convs(workspace_id, convs)
+            return self._to_record(convs[cid], msgs), evicted_title
+
+    def rename(self, workspace_id: str, conversation_id: str, title: str, title_source: str = "user") -> Optional[ConversationRecord]:
+        with _LOCK:
+            convs = self._load_convs(workspace_id)
+            c = convs.get(conversation_id)
+            if not c or c.get("deleted_at"):
+                return None
+            if title_source == "auto" and c.get("title_source") == "user":
+                return self._to_record(c, self._load_msgs(workspace_id))
+            c["title"] = (title or "New chat").strip()[:120] or "New chat"
+            c["title_source"] = title_source
+            self._save_convs(workspace_id, convs)
+            return self._to_record(c, self._load_msgs(workspace_id))
+
+    def soft_delete(self, workspace_id: str, conversation_id: str) -> bool:
+        with _LOCK:
+            convs = self._load_convs(workspace_id)
+            c = convs.get(conversation_id)
+            if not c or c.get("deleted_at"):
+                return False
+            c["deleted_at"] = _now_iso()
+            self._save_convs(workspace_id, convs)
+            return True
+
+    def restore(self, workspace_id: str, conversation_id: str) -> Optional[ConversationRecord]:
+        with _LOCK:
+            convs = self._load_convs(workspace_id)
+            c = convs.get(conversation_id)
+            if not c:
+                return None
+            c["deleted_at"] = None
+            c["updated_at"] = _now_iso()
+            self._save_convs(workspace_id, convs)
+            return self._to_record(c, self._load_msgs(workspace_id))
+
+    def touch(self, workspace_id: str, conversation_id: str) -> None:
+        with _LOCK:
+            convs = self._load_convs(workspace_id)
+            c = convs.get(conversation_id)
+            if c:
+                c["updated_at"] = _now_iso()
+                self._save_convs(workspace_id, convs)
+
+    def purge_deleted(self, older_than_seconds: int = 30) -> int:
+        return 0
+
+
+class FilesAnswerCacheRepo:
+    def _path(self, workspace_id: str) -> Path:
+        return _ws_dirs(workspace_id)["meta"] / "answer_cache.json"
+
+    def _load(self, workspace_id: str) -> dict[str, dict[str, Any]]:
+        p = self._path(workspace_id)
+        if not p.exists():
+            return {}
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    def _save(self, workspace_id: str, data: dict[str, dict[str, Any]]) -> None:
+        p = self._path(workspace_id)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data), encoding="utf-8")
+
+    def get(self, workspace_id: str, key_hash: str, data_version: str) -> Optional[dict[str, Any]]:
+        with _LOCK:
+            data = self._load(workspace_id)
+            row = data.get(key_hash)
+            if not row:
+                return None
+            if row.get("data_version") != data_version:
+                data.pop(key_hash, None)
+                self._save(workspace_id, data)
+                return None
+            created = datetime.fromisoformat(row["created_at"])
+            if datetime.now(timezone.utc) - created > timedelta(days=CACHE_TTL_DAYS):
+                data.pop(key_hash, None)
+                self._save(workspace_id, data)
+                return None
+            row["hits"] = int(row.get("hits", 1)) + 1
+            row["last_hit_at"] = _now_iso()
+            self._save(workspace_id, data)
+            return dict(row["response"])
+
+    def put(self, workspace_id: str, key_hash: str, data_version: str, response: dict[str, Any], max_rows: int = MAX_CACHE_ROWS_PER_WORKSPACE) -> None:
+        with _LOCK:
+            data = self._load(workspace_id)
+            now = _now_iso()
+            data[key_hash] = {
+                "data_version": data_version,
+                "response": response,
+                "hits": 1,
+                "created_at": now,
+                "last_hit_at": now,
+            }
+            if len(data) > max_rows:
+                ordered = sorted(data.items(), key=lambda kv: kv[1].get("last_hit_at", ""))
+                for k, _ in ordered[: len(data) - max_rows]:
+                    data.pop(k, None)
+            self._save(workspace_id, data)
+
+    def invalidate_workspace(self, workspace_id: str) -> None:
+        with _LOCK:
+            p = self._path(workspace_id)
+            if p.exists():
+                p.unlink(missing_ok=True)
+
+
 class FilesChatRepo:
     def _path(self, workspace_id: str) -> Path:
         return _ws_dirs(workspace_id)["meta"] / "chat_history.jsonl"
 
-    def append_message(self, workspace_id: str, msg: dict[str, Any]) -> dict[str, Any]:
+    def append_message(
+        self, workspace_id: str, msg: dict[str, Any], conversation_id: Optional[str] = None
+    ) -> dict[str, Any]:
         with _LOCK:
+            conv_repo = FilesConversationRepo()
+            cid = conversation_id or msg.get("conversation_id")
+            if not cid:
+                active = conv_repo.get_active(workspace_id)
+                if active is None:
+                    active, _ = conv_repo.create_or_reuse_empty(workspace_id)
+                cid = active.id
             p = self._path(workspace_id)
             p.parent.mkdir(parents=True, exist_ok=True)
+            rows = [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()] if p.exists() else []
             entry = {
                 "id": msg.get("id") or str(uuid.uuid4()),
+                "conversation_id": cid,
                 "role": msg.get("role", "user"),
                 "content": msg.get("content", ""),
                 "payload": msg.get("payload") or {},
                 "created_at": msg.get("created_at") or _now_iso(),
             }
-            with open(p, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            rows.append(entry)
+            # Enforce max 200 messages per conversation
+            c_rows = [r for r in rows if r.get("conversation_id") == cid]
+            if len(c_rows) > MAX_MESSAGES_PER_CHAT:
+                drop_ids = {r["id"] for r in c_rows[: len(c_rows) - MAX_MESSAGES_PER_CHAT]}
+                rows = [r for r in rows if r.get("id") not in drop_ids]
+            p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+            conv_repo.touch(workspace_id, cid)
             return entry
 
-    def list_messages(self, workspace_id: str, limit: int = 100) -> list[dict[str, Any]]:
+    def list_messages(
+        self, workspace_id: str, limit: int = MAX_MESSAGES_PER_CHAT, conversation_id: Optional[str] = None
+    ) -> list[dict[str, Any]]:
+        with _LOCK:
+            conv_repo = FilesConversationRepo()
+            conv_repo.list_conversations(workspace_id)  # triggers legacy migration if needed
+            p = self._path(workspace_id)
+            if not p.exists():
+                return []
+            rows = [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+            if conversation_id is not None:
+                rows = [r for r in rows if r.get("conversation_id") == conversation_id]
+            else:
+                active = conv_repo.get_active(workspace_id)
+                if active is not None:
+                    rows = [r for r in rows if r.get("conversation_id") == active.id]
+            return rows[-limit:]
+
+    def list_recent_user_questions(self, workspace_id: str, limit: int = 50) -> list[str]:
         with _LOCK:
             p = self._path(workspace_id)
             if not p.exists():
                 return []
             rows = [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
-            return rows[-limit:]
+            qs = [str(r.get("content") or "").strip() for r in rows if r.get("role") == "user" and str(r.get("content") or "").strip()]
+            return qs[-limit:]
 
-    def clear(self, workspace_id: str) -> None:
+    def clear(self, workspace_id: str, conversation_id: Optional[str] = None) -> None:
         with _LOCK:
             p = self._path(workspace_id)
-            if p.exists():
+            if not p.exists():
+                return
+            if conversation_id is None:
                 p.unlink(missing_ok=True)
+                return
+            rows = [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+            kept = [r for r in rows if r.get("conversation_id") != conversation_id]
+            p.write_text(("\n".join(json.dumps(r, ensure_ascii=False) for r in kept) + "\n") if kept else "", encoding="utf-8")
 
 
 class FilesAuditRepo:
@@ -657,7 +939,9 @@ def build_files_repos() -> RepoBundle:
         workspaces=FilesWorkspaceRepo(),
         invoices=FilesInvoiceRepo(),
         chunks=FilesChunkRepo(),
+        conversations=FilesConversationRepo(),
         chat=FilesChatRepo(),
+        answer_cache=FilesAnswerCacheRepo(),
         audit=FilesAuditRepo(),
         jobs=FilesJobRepo(),
         usage=FilesUsageRepo(),

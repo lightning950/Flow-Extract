@@ -164,7 +164,9 @@ def _ensure_rag_index_on_startup():
         while True:
             time.sleep(6 * 3600)
             try:
-                get_repos().workspaces.delete_inactive_older_than(RETENTION_DAYS)
+                repos = get_repos()
+                repos.workspaces.delete_inactive_older_than(RETENTION_DAYS)
+                repos.conversations.purge_deleted(older_than_seconds=30)
             except Exception:
                 pass
 
@@ -207,7 +209,28 @@ def readiness_check():
 
 class ChatRequest(BaseModel):
     message: str
-    history: Optional[list[dict[str, str]]] = None
+    history: Optional[list[dict[str, Any]]] = None
+    conversation_id: Optional[str] = None
+
+
+class ConversationRenameRequest(BaseModel):
+    title: str
+
+
+def _ws_hash(workspace_id: str) -> str:
+    return hashlib.sha256(workspace_id.encode("utf-8")).hexdigest()[:16]
+
+
+def _conv_to_dict(c) -> dict[str, Any]:
+    return {
+        "id": c.id,
+        "title": c.title,
+        "title_source": c.title_source,
+        "created_at": c.created_at,
+        "updated_at": c.updated_at,
+        "message_count": c.message_count,
+        "preview": c.preview,
+    }
 
 
 @app.delete("/api/workspace")
@@ -219,16 +242,98 @@ def delete_my_workspace(response: Response, workspace_id: str = Depends(get_work
     return {"status": "deleted", "workspace_id": workspace_id}
 
 
+@app.get("/api/conversations")
+def list_conversations(workspace_id: str = Depends(get_workspace)):
+    """List non-deleted conversations for the current workspace (most recently updated first)."""
+    repos = get_repos()
+    convs = repos.conversations.list_conversations(workspace_id)
+    recent_qs = repos.chat.list_recent_user_questions(workspace_id, limit=50)
+    return {
+        "workspace_hash": _ws_hash(workspace_id),
+        "conversations": [_conv_to_dict(c) for c in convs],
+        "recent_questions": recent_qs,
+    }
+
+
+@app.post("/api/conversations")
+def create_conversation(workspace_id: str = Depends(get_workspace)):
+    """Create a new conversation or return the active empty one; evicts oldest if >= 30."""
+    repos = get_repos()
+    conv, evicted_title = repos.conversations.create_or_reuse_empty(workspace_id)
+    return {"conversation": _conv_to_dict(conv), "evicted_title": evicted_title}
+
+
+@app.patch("/api/conversations/{conversation_id}")
+def rename_conversation(
+    conversation_id: str,
+    body: ConversationRenameRequest,
+    workspace_id: str = Depends(get_workspace),
+):
+    """Rename a conversation as user-edited (never overwritten by auto-titling)."""
+    clean = (body.title or "").strip()
+    if not clean:
+        raise HTTPException(status_code=400, detail="Title cannot be empty")
+    conv = get_repos().conversations.rename(workspace_id, conversation_id, clean, title_source="user")
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return {"conversation": _conv_to_dict(conv)}
+
+
+@app.delete("/api/conversations/{conversation_id}")
+def delete_conversation(conversation_id: str, workspace_id: str = Depends(get_workspace)):
+    """Soft-delete a conversation (restorable during undo window)."""
+    ok = get_repos().conversations.soft_delete(workspace_id, conversation_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return {"status": "deleted", "id": conversation_id}
+
+
+@app.post("/api/conversations/{conversation_id}/restore")
+def restore_conversation(conversation_id: str, workspace_id: str = Depends(get_workspace)):
+    """Restore a soft-deleted conversation."""
+    conv = get_repos().conversations.restore(workspace_id, conversation_id)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return {"conversation": _conv_to_dict(conv)}
+
+
+@app.get("/api/conversations/{conversation_id}/messages")
+def get_conversation_messages(conversation_id: str, workspace_id: str = Depends(get_workspace)):
+    """Return messages for a specific conversation."""
+    repos = get_repos()
+    conv = repos.conversations.get(workspace_id, conversation_id)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return {
+        "conversation": _conv_to_dict(conv),
+        "messages": repos.chat.list_messages(workspace_id, conversation_id=conversation_id),
+    }
+
+
 @app.get("/api/chat/history")
 def get_chat_history(workspace_id: str = Depends(get_workspace)):
-    """Return persistent chat history for the current workspace."""
-    return {"messages": get_repos().chat.list_messages(workspace_id)}
+    """Return persistent chat history for the active (most recently updated) conversation."""
+    repos = get_repos()
+    active = repos.conversations.get_active(workspace_id)
+    msgs = repos.chat.list_messages(workspace_id, conversation_id=active.id if active else None)
+    return {
+        "workspace_hash": _ws_hash(workspace_id),
+        "active_conversation_id": active.id if active else None,
+        "messages": msgs,
+    }
 
 
 @app.delete("/api/chat/history")
-def clear_chat_history(workspace_id: str = Depends(get_workspace)):
-    """Clear chat history for the current workspace."""
-    get_repos().chat.clear(workspace_id)
+def clear_chat_history(
+    conversation_id: Optional[str] = None,
+    workspace_id: str = Depends(get_workspace),
+):
+    """Clear chat history for the active/specified conversation or entire workspace."""
+    repos = get_repos()
+    if conversation_id:
+        repos.chat.clear(workspace_id, conversation_id=conversation_id)
+    else:
+        repos.chat.clear(workspace_id)
     return {"status": "cleared"}
 
 
@@ -266,6 +371,31 @@ def _client_ip_from_request(request: Optional[Request]) -> str:
     if fwd:
         return fwd.split(",")[0].strip()
     return request.client.host if request.client else "unknown"
+
+
+def _persist_chat_turn(
+    workspace_id: str,
+    conversation_id: Optional[str],
+    question: str,
+    res: dict[str, Any],
+) -> Optional[str]:
+    """Persist a completed user/assistant turn and auto-title new conversations."""
+    repos = get_repos()
+    cid = conversation_id
+    conv = repos.conversations.get(workspace_id, cid) if cid else repos.conversations.get_active(workspace_id)
+    if conv is None:
+        conv, _ = repos.conversations.create_or_reuse_empty(workspace_id)
+    cid = conv.id
+    repos.chat.append_message(workspace_id, {"role": "user", "content": question}, conversation_id=cid)
+    repos.chat.append_message(
+        workspace_id,
+        {"role": "assistant", "content": res.get("answer", ""), "payload": res},
+        conversation_id=cid,
+    )
+    if conv.title_source == "auto" and (conv.title == "New chat" or conv.message_count == 0):
+        auto_title = invoice_chat.generate_conversation_title(question, res.get("tool_calls"))
+        repos.conversations.rename(workspace_id, cid, auto_title, title_source="auto")
+    return cid
 
 
 @app.post("/api/chat")
@@ -313,8 +443,8 @@ def chat_with_invoices(
         res = invoice_chat.ask_invoices(body.message, history=body.history, workspace_id=workspace_id)
         repos.usage.increment(day, f"ws:{workspace_id}", "chat", 1)
         if res.get("kind") in {"answer", "greeting", "off_topic", "no_results"}:
-            repos.chat.append_message(workspace_id, {"role": "user", "content": body.message})
-            repos.chat.append_message(workspace_id, {"role": "assistant", "content": res.get("answer", ""), "payload": res})
+            cid = _persist_chat_turn(workspace_id, body.conversation_id, body.message, res)
+            res["conversation_id"] = cid
         return res
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -370,6 +500,9 @@ def chat_with_invoices_stream(
             res = invoice_chat.ask_invoices(
                 body.message, history=body.history, on_event=_emit, workspace_id=workspace_id
             )
+            repos.usage.increment(day, f"ws:{workspace_id}", "chat", 1)
+            if res.get("kind") in {"answer", "greeting", "off_topic", "no_results"}:
+                _persist_chat_turn(workspace_id, body.conversation_id, body.message, res)
             # Ensure pre-model/error responses also emit a final event
             if res.get("kind") in {"empty_workspace", "no_valid_invoices", "indexing", "error"}:
                 q_events.put((

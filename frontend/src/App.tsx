@@ -21,6 +21,7 @@ import { AuditDrawer } from './components/AuditDrawer';
 import { Arc } from './components/Arc';
 import { getInitials, getHue, formatDisplayDate } from './utils/format';
 import { toggleAskTab, type RightPanelTab } from './utils/askPanel';
+import { clearAllChatStorage } from './utils/askPanel';
 import { runWithColdStartRetry } from './utils/coldStart';
 import {
   LEFT_DEFAULT_PX,
@@ -185,6 +186,7 @@ export function App() {
       setSelectedId(null);
       setCurrentInvoice(null);
       setJobs([]);
+      clearAllChatStorage();
       showToast('Workspace data deleted');
     } catch {
       showToast('Failed to delete workspace');

@@ -7,12 +7,17 @@ import {
   TABLE_PREVIEW_LIMIT,
   appendPendingChatTurn,
   buildDynamicStarterPrompts,
+  clearAllChatStorage,
   deriveAskWorkspaceState,
   failPendingChatMessage,
   getCharacterCountState,
   getVisibleChatRows,
   getWorkingLoaderLabel,
+  groupConversationsByRecency,
+  loadLastActiveChatFromStorage,
+  nextConversationNavIndex,
   resolvePendingChatMessage,
+  saveLastActiveChatToStorage,
   shouldShowSourcesRow,
   shouldShowTrailingTable,
   sortChatRows,
@@ -200,5 +205,49 @@ describe('askPanel helpers', () => {
     assert.equal(askSrc.includes('Done in'), false);
     assert.equal(askSrc.includes('Failed after'), false);
     assert.ok(askSrc.includes('errorLabel="Stopped"'));
+  });
+
+  it('groups conversations by Today / Yesterday / Earlier, filters by search, and navigates via keyboard', () => {
+    const now = new Date('2026-12-25T12:00:00Z');
+    const convs = [
+      { id: '1', title: 'Audit', title_source: 'auto' as const, created_at: '', updated_at: '2026-12-25T10:00:00Z', message_count: 2, preview: '11 invoices' },
+      { id: '2', title: 'GST: Clicktech', title_source: 'auto' as const, created_at: '', updated_at: '2026-12-24T10:00:00Z', message_count: 4, preview: 'CGST + SGST' },
+      { id: '3', title: 'Earlier chat', title_source: 'auto' as const, created_at: '', updated_at: '2026-12-20T10:00:00Z', message_count: 1, preview: 'Old' },
+    ];
+    const grouped = groupConversationsByRecency(convs, '', now);
+    assert.equal(grouped.Today.length, 1);
+    assert.equal(grouped.Yesterday.length, 1);
+    assert.equal(grouped.Earlier.length, 1);
+
+    const filtered = groupConversationsByRecency(convs, 'clicktech', now);
+    assert.equal(filtered.Yesterday.length, 1);
+    assert.equal(filtered.Today.length, 0);
+
+    assert.equal(nextConversationNavIndex(-1, 'ArrowDown', 3), 0);
+    assert.equal(nextConversationNavIndex(0, 'ArrowDown', 3), 1);
+    assert.equal(nextConversationNavIndex(2, 'ArrowDown', 3), 2);
+    assert.equal(nextConversationNavIndex(2, 'ArrowUp', 3), 1);
+  });
+
+  it('saves, loads, and clears localStorage chat cache safely', () => {
+    const store = new Map<string, string>();
+    (globalThis as any).localStorage = {
+      get length() { return store.size; },
+      key: (i: number) => Array.from(store.keys())[i] ?? null,
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+    };
+
+    saveLastActiveChatToStorage('wshash1', 'conv_1', [
+      { id: 'u1', role: 'user', content: 'Total spend?' },
+    ]);
+    const loaded = loadLastActiveChatFromStorage('wshash1');
+    assert.equal(loaded?.conversationId, 'conv_1');
+    assert.equal(loaded?.messages.length, 1);
+
+    clearAllChatStorage();
+    assert.equal(loadLastActiveChatFromStorage('wshash1'), null);
+    delete (globalThis as any).localStorage;
   });
 });

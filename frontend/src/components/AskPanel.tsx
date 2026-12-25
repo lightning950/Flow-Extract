@@ -1,8 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import type { ChatMessage, ChatRow, ChatRowsTotals } from '../types';
-import { askInvoicesStream, clearChatHistory, fetchChatHistory } from '../api/client';
+import type { ChatMessage, ChatRow, ChatRowsTotals, ConversationSummary } from '../types';
+import {
+  askInvoicesStream,
+  createConversation,
+  deleteConversation,
+  fetchChatHistory,
+  fetchConversationMessages,
+  fetchConversations,
+  renameConversation,
+  restoreConversation,
+} from '../api/client';
 import { formatDisplayDate, formatMoney } from '../utils/format';
 import {
   MAX_QUESTION_CHARS,
@@ -13,7 +22,11 @@ import {
   getCharacterCountState,
   getVisibleChatRows,
   getWorkingLoaderLabel,
+  groupConversationsByRecency,
+  loadLastActiveChatFromStorage,
+  nextConversationNavIndex,
   resolvePendingChatMessage,
+  saveLastActiveChatToStorage,
   shouldShowSourcesRow,
   shouldShowTrailingTable,
   sortChatRows,
@@ -168,6 +181,25 @@ const ChatRowsTable: React.FC<{
   );
 };
 
+function mapServerMessages(
+  rows: Array<{ id: string; role: 'user' | 'assistant'; content: string; payload?: any }>
+): ChatMessage[] {
+  return rows.map((m) => ({
+    id: m.id,
+    role: m.role,
+    content: m.content,
+    kind: m.payload?.kind,
+    toolCalls: m.payload?.tool_calls,
+    sources: m.payload?.sources,
+    rows: m.payload?.report ? [] : m.payload?.rows,
+    rowsTotals: m.payload?.report ? null : (m.payload?.rows_totals ?? null),
+    report: m.payload?.report ?? null,
+    complete: m.payload?.complete,
+    outcome: m.payload?.outcome ?? null,
+    loaderStatus: m.role === 'assistant' ? 'done' : undefined,
+  }));
+}
+
 export const AskPanel: React.FC<AskPanelProps> = ({
   isActive,
   onSelectDocId,
@@ -176,16 +208,49 @@ export const AskPanel: React.FC<AskPanelProps> = ({
   onShowQueueTab,
   onAnswerArrived,
 }) => {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [wsHash, setWsHash] = useState<string>('default');
+  const [activeConvId, setActiveConvId] = useState<string | null>(() => {
+    const cached = loadLastActiveChatFromStorage('default');
+    return cached?.conversationId ?? null;
+  });
+  const [messagesByConv, setMessagesByConv] = useState<Record<string, ChatMessage[]>>(() => {
+    const cached = loadLastActiveChatFromStorage('default');
+    if (cached?.conversationId && cached.messages.length > 0) {
+      return { [cached.conversationId]: cached.messages };
+    }
+    return {};
+  });
+  const [pendingByConv, setPendingByConv] = useState<Record<string, boolean>>({});
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [recentQuestions, setRecentQuestions] = useState<string[]>([]);
+  const [recallIdx, setRecallIdx] = useState<number>(-1);
+  const [panelView, setPanelView] = useState<'chat' | 'history'>('chat');
+  const [historySearch, setHistorySearch] = useState('');
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [focusedConvIdx, setFocusedConvIdx] = useState<number>(-1);
+  const [editingConvId, setEditingConvId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState('');
+  const [undoDelete, setUndoDelete] = useState<{ id: string; title: string } | null>(null);
+  const [noticeBanner, setNoticeBanner] = useState<string | null>(null);
+
   const [input, setInput] = useState('');
-  const [isLoading, setIsLoading] = useState(false);
   const [isSlowPending, setIsSlowPending] = useState(false);
   const [lastQuestion, setLastQuestion] = useState<string | null>(null);
+
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
-  const requestIdRef = useRef(0);
+  const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const abortByConvRef = useRef<Record<string, AbortController>>({});
+  const reqIdByConvRef = useRef<Record<string, number>>({});
+  const activeConvIdRef = useRef<string | null>(activeConvId);
+  activeConvIdRef.current = activeConvId;
+
+  const currentKey = activeConvId || '__draft__';
+  const messages = messagesByConv[currentKey] || [];
+  const isLoading = Boolean(pendingByConv[currentKey]);
 
   const {
     arcState,
@@ -198,6 +263,12 @@ export const AskPanel: React.FC<AskPanelProps> = ({
     cancelRequest,
     setForcedState,
   } = useArcState();
+
+  const showInlineNotice = (msg: string) => {
+    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    setNoticeBanner(msg);
+    noticeTimerRef.current = setTimeout(() => setNoticeBanner(null), 4500);
+  };
 
   // Dev-only state override hook for visual verification (excluded from production builds)
   useEffect(() => {
@@ -219,45 +290,74 @@ export const AskPanel: React.FC<AskPanelProps> = ({
   );
   const charState = useMemo(() => getCharacterCountState(input), [input]);
 
+  const refreshConversations = async () => {
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const data = await fetchConversations();
+      if (data.workspace_hash) setWsHash(data.workspace_hash);
+      setConversations(data.conversations || []);
+      setRecentQuestions(data.recent_questions || []);
+    } catch {
+      setHistoryError("I couldn't load saved chats right now.");
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
   useEffect(() => {
     let cancelled = false;
     fetchChatHistory()
       .then((hist) => {
-        if (cancelled || !hist || hist.length === 0) return;
-        const mapped: ChatMessage[] = hist.map((m) => ({
-          id: m.id,
-          role: m.role,
-          content: m.content,
-          kind: m.payload?.kind,
-          toolCalls: m.payload?.tool_calls,
-          sources: m.payload?.sources,
-          rows: m.payload?.report ? [] : m.payload?.rows,
-          rowsTotals: m.payload?.report ? null : (m.payload?.rows_totals ?? null),
-          report: m.payload?.report ?? null,
-          complete: m.payload?.complete,
-          loaderStatus: m.role === 'assistant' ? 'done' : undefined,
-        }));
-        setMessages(mapped);
+        if (cancelled) return;
+        const hash = hist.workspace_hash || 'default';
+        setWsHash(hash);
+
+        // Instant paint from workspace-scoped localStorage before reconciling
+        const cached = loadLastActiveChatFromStorage(hash);
+        if (cached?.conversationId && cached.messages.length > 0) {
+          setActiveConvId((prev) => prev || cached.conversationId);
+          setMessagesByConv((prev) =>
+            prev[cached.conversationId!] ? prev : { ...prev, [cached.conversationId!]: cached.messages }
+          );
+        }
+
+        const cid = hist.active_conversation_id || cached?.conversationId || null;
+        if (cid) {
+          setActiveConvId(cid);
+          const mapped = mapServerMessages(hist.messages || []);
+          setMessagesByConv((prev) => ({ ...prev, [cid]: mapped }));
+          saveLastActiveChatToStorage(hash, cid, mapped);
+        }
       })
       .catch(() => {});
+    void refreshConversations();
     return () => {
       cancelled = true;
     };
   }, []);
 
   useEffect(() => {
+    if (activeConvId && messages.length > 0) {
+      saveLastActiveChatToStorage(wsHash, activeConvId, messages);
+    }
+  }, [wsHash, activeConvId, messages]);
+
+  useEffect(() => {
     return () => {
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
-      abortRef.current?.abort();
+      if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+      Object.values(abortByConvRef.current).forEach((c) => c.abort());
     };
   }, []);
 
   useEffect(() => {
-    if (isActive && !isEmptyWorkspace) {
+    if (isActive && panelView === 'chat' && !isEmptyWorkspace) {
       const t = setTimeout(() => inputRef.current?.focus(), 40);
       return () => clearTimeout(t);
     }
-  }, [isActive, isEmptyWorkspace]);
+  }, [isActive, panelView, isEmptyWorkspace]);
 
   useEffect(() => {
     if (!isLoading) {
@@ -269,20 +369,103 @@ export const AskPanel: React.FC<AskPanelProps> = ({
   }, [isLoading]);
 
   useEffect(() => {
-    if (scrollRef.current) {
+    if (scrollRef.current && panelView === 'chat') {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [messages, isLoading]);
+  }, [messages, isLoading, panelView]);
+
+  const handleNewChat = async () => {
+    if (messages.length === 0 || isLoading) return;
+    try {
+      const { conversation, evicted_title } = await createConversation();
+      setActiveConvId(conversation.id);
+      setMessagesByConv((prev) => ({ ...prev, [conversation.id]: [] }));
+      setPanelView('chat');
+      setRecallIdx(-1);
+      if (evicted_title) {
+        showInlineNotice(`Removed oldest chat "${evicted_title}" (30-chat limit)`);
+      }
+      void refreshConversations();
+    } catch {
+      showInlineNotice("Couldn't start a new chat right now");
+    }
+  };
+
+  const handleOpenConversation = async (convId: string) => {
+    setActiveConvId(convId);
+    setPanelView('chat');
+    setRecallIdx(-1);
+    if (!messagesByConv[convId]) {
+      try {
+        const res = await fetchConversationMessages(convId);
+        const mapped = mapServerMessages(res.messages || []);
+        setMessagesByConv((prev) => ({ ...prev, [convId]: mapped }));
+        saveLastActiveChatToStorage(wsHash, convId, mapped);
+      } catch {
+        showInlineNotice("Couldn't load that conversation");
+      }
+    }
+  };
+
+  const handleCommitRename = async (convId: string) => {
+    const trimmed = editingTitle.trim();
+    setEditingConvId(null);
+    if (!trimmed) return;
+    try {
+      const updated = await renameConversation(convId, trimmed);
+      setConversations((prev) => prev.map((c) => (c.id === convId ? updated : c)));
+    } catch {
+      showInlineNotice("Couldn't rename chat");
+    }
+  };
+
+  const handleDeleteConversation = async (conv: ConversationSummary) => {
+    try {
+      await deleteConversation(conv.id);
+      setConversations((prev) => prev.filter((c) => c.id !== conv.id));
+      if (activeConvId === conv.id) {
+        const remaining = conversations.filter((c) => c.id !== conv.id);
+        if (remaining.length > 0) {
+          void handleOpenConversation(remaining[0].id);
+        } else {
+          setActiveConvId(null);
+        }
+      }
+      if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+      setUndoDelete({ id: conv.id, title: conv.title });
+      undoTimerRef.current = setTimeout(() => setUndoDelete(null), 6000);
+    } catch {
+      showInlineNotice("Couldn't delete chat");
+    }
+  };
+
+  const handleUndoDelete = async () => {
+    if (!undoDelete) return;
+    const target = undoDelete;
+    setUndoDelete(null);
+    if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+    try {
+      const restored = await restoreConversation(target.id);
+      setConversations((prev) => [restored, ...prev]);
+      void handleOpenConversation(restored.id);
+    } catch {
+      showInlineNotice("Couldn't restore that chat");
+    }
+  };
 
   const runRequestForAssistantId = async (
     q: string,
     assistantId: string,
+    targetConvId: string,
     reqId: number,
-    historyPayload: Array<{ role: 'user' | 'assistant'; content: string }>
+    historyPayload: Array<{ role: 'user' | 'assistant'; content: string; tool_calls?: any[]; sources?: string[] }>
   ) => {
-    abortRef.current?.abort();
+    abortByConvRef.current[targetConvId]?.abort();
     const controller = new AbortController();
-    abortRef.current = controller;
+    abortByConvRef.current[targetConvId] = controller;
+
+    const isLatestForConv = () =>
+      reqId === reqIdByConvRef.current[targetConvId] && !controller.signal.aborted;
 
     try {
       const res = await askInvoicesStream(
@@ -290,9 +473,10 @@ export const AskPanel: React.FC<AskPanelProps> = ({
         historyPayload,
         {
           onData: (dataPayload) => {
-            if (reqId !== requestIdRef.current || controller.signal.aborted) return;
-            setMessages((prev) =>
-              prev.map((m) =>
+            if (!isLatestForConv()) return;
+            setMessagesByConv((prev) => ({
+              ...prev,
+              [targetConvId]: (prev[targetConvId] || []).map((m) =>
                 m.id === assistantId
                   ? {
                       ...m,
@@ -301,32 +485,44 @@ export const AskPanel: React.FC<AskPanelProps> = ({
                       report: dataPayload.report ?? null,
                     }
                   : m
-              )
-            );
+              ),
+            }));
           },
           onDelta: (partialText) => {
-            if (reqId !== requestIdRef.current || controller.signal.aborted) return;
-            setMessages((prev) =>
-              prev.map((m) => (m.id === assistantId ? { ...m, content: partialText } : m))
-            );
+            if (!isLatestForConv()) return;
+            setMessagesByConv((prev) => ({
+              ...prev,
+              [targetConvId]: (prev[targetConvId] || []).map((m) =>
+                m.id === assistantId ? { ...m, content: partialText } : m
+              ),
+            }));
           },
         },
-        controller.signal
+        controller.signal,
+        targetConvId.startsWith('__') ? undefined : targetConvId
       );
-      if (reqId !== requestIdRef.current || controller.signal.aborted) return;
+      if (!isLatestForConv()) return;
 
-      setMessages((prev) => resolvePendingChatMessage(prev, assistantId, res, q));
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [targetConvId]: resolvePendingChatMessage(prev[targetConvId] || [], assistantId, res, q),
+      }));
+
       if (res.kind === 'indexing') {
         retryTimerRef.current = setTimeout(() => {
-          void runRequestForAssistantId(q, assistantId, reqId, historyPayload);
+          void runRequestForAssistantId(q, assistantId, targetConvId, reqId, historyPayload);
         }, 1200);
         return;
       }
-      completeRequest(res);
+
+      if (activeConvIdRef.current === targetConvId) {
+        completeRequest(res);
+      }
       onAnswerArrived?.();
-      setIsLoading(false);
+      setPendingByConv((prev) => ({ ...prev, [targetConvId]: false }));
+      void refreshConversations();
     } catch (err: any) {
-      if (reqId !== requestIdRef.current || controller.signal.aborted) return;
+      if (!isLatestForConv()) return;
       const navOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
       const offline = isNetworkOfflineError(err, navOnline);
       const detail = offline
@@ -334,9 +530,14 @@ export const AskPanel: React.FC<AskPanelProps> = ({
         : err?.response?.data?.detail ||
           err?.message ||
           "I couldn't complete that request. Click Retry to try again.";
-      failRequest(err);
-      setMessages((prev) => failPendingChatMessage(prev, assistantId, detail, q));
-      setIsLoading(false);
+      if (activeConvIdRef.current === targetConvId) {
+        failRequest(err);
+      }
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [targetConvId]: failPendingChatMessage(prev[targetConvId] || [], assistantId, detail, q),
+      }));
+      setPendingByConv((prev) => ({ ...prev, [targetConvId]: false }));
     }
   };
 
@@ -345,30 +546,55 @@ export const AskPanel: React.FC<AskPanelProps> = ({
     if (!q || isLoading || isEmptyWorkspace || q.length > MAX_QUESTION_CHARS) return;
 
     setLastQuestion(q);
+    setRecentQuestions((prev) => [...prev, q].slice(-50));
+    setRecallIdx(-1);
 
-    // If currently offline, preserve draft and show offline state without firing a request
     if (!isOnline) {
       failRequest(new Error('Network Error'));
       return;
     }
 
-    const reqId = ++requestIdRef.current;
+    let targetConvId = activeConvId;
+    if (!targetConvId) {
+      try {
+        const { conversation, evicted_title } = await createConversation();
+        targetConvId = conversation.id;
+        setActiveConvId(targetConvId);
+        if (evicted_title) {
+          showInlineNotice(`Removed oldest chat "${evicted_title}" (30-chat limit)`);
+        }
+      } catch {
+        targetConvId = '__draft__';
+      }
+    }
+
+    const reqId = (reqIdByConvRef.current[targetConvId] || 0) + 1;
+    reqIdByConvRef.current[targetConvId] = reqId;
     const now = Date.now();
     const userId = `u-${now}`;
     const assistantId = `a-${now}-${Math.random().toString(36).slice(2, 6)}`;
 
-    const historyPayload = messages
+    const prevMsgs = messagesByConv[targetConvId] || [];
+    const historyPayload = prevMsgs
       .filter((m) => !m.error && m.loaderStatus !== 'working' && m.kind !== 'indexing')
       .slice(-6)
-      .map((m) => ({ role: m.role, content: m.content }));
+      .map((m) => ({
+        role: m.role,
+        content: m.content,
+        tool_calls: m.toolCalls,
+        sources: m.sources,
+      }));
 
-    setMessages((prev) => appendPendingChatTurn(prev, q, userId, assistantId));
+    setMessagesByConv((prev) => ({
+      ...prev,
+      [targetConvId!]: appendPendingChatTurn(prev[targetConvId!] || [], q, userId, assistantId),
+    }));
     if (questionText === input) {
       setInput('');
     }
-    setIsLoading(true);
+    setPendingByConv((prev) => ({ ...prev, [targetConvId!]: true }));
     beginRequest();
-    await runRequestForAssistantId(q, assistantId, reqId, historyPayload);
+    await runRequestForAssistantId(q, assistantId, targetConvId, reqId, historyPayload);
   };
 
   const linkifyDocIds = (children: React.ReactNode): React.ReactNode => {
@@ -443,41 +669,239 @@ export const AskPanel: React.FC<AskPanelProps> = ({
     return null;
   };
 
+  const groupedConvs = useMemo(
+    () => groupConversationsByRecency(conversations, historySearch),
+    [conversations, historySearch]
+  );
+  const flatFilteredConvs = useMemo(
+    () => [...groupedConvs.Today, ...groupedConvs.Yesterday, ...groupedConvs.Earlier],
+    [groupedConvs]
+  );
+
+  const statusCountsLine = workspaceMeta
+    ? `${workspaceMeta.validCount} ready · ${workspaceMeta.rejectedCount} rejected`
+    : undefined;
+
   return (
     <div className="ask-panel" hidden={!isActive}>
       <div className="ask-panel-head">
-        <div className="arc-header-row">
-          <Arc state={arcState} size="header" />
-          <div className="arc-header-text">
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-              <h3 className="ask-panel-title">Arc</h3>
-              {messages.length > 0 && (
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => {
-                    setMessages([]);
-                    void clearChatHistory().catch(() => {});
-                  }}
-                >
-                  Clear
-                </button>
-              )}
-            </div>
-            <ArcStatus
-              status={lastOutcome}
-              onOpenDocId={onSelectDocId}
-              onShowReview={() => onShowQueueTab?.('NEEDS_REVIEW')}
-              onRetry={() => {
-                const q = lastQuestion || input.trim();
-                if (q) void sendQuestion(q);
-              }}
-              canRetry={Boolean(lastQuestion || input.trim())}
-            />
+        {panelView === 'history' ? (
+          <div className="ask-history-head">
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Back to chat"
+              title="Back to chat"
+              onClick={() => setPanelView('chat')}
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M10 3.5L5.5 8 10 12.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </button>
+            <h3 className="ask-panel-title">Chats</h3>
           </div>
-        </div>
+        ) : (
+          <div className="arc-header-row">
+            <Arc state={arcState} size="header" className="arc-header-28" />
+            <div className="arc-header-text">
+              <div className="arc-header-top">
+                <div className="arc-title-group">
+                  <h3 className="ask-panel-title">Arc</h3>
+                  {statusCountsLine && <span className="arc-header-counts">{statusCountsLine}</span>}
+                </div>
+                <div className="arc-header-actions">
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="New chat"
+                    title={messages.length === 0 ? 'Current chat is empty' : 'New chat'}
+                    disabled={messages.length === 0 || isLoading}
+                    onClick={() => void handleNewChat()}
+                  >
+                    <svg viewBox="0 0 16 16" aria-hidden="true">
+                      <path d="M8 3.5v9M3.5 8h9" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="Chats"
+                    title="Chats"
+                    onClick={() => {
+                      setPanelView('history');
+                      setFocusedConvIdx(0);
+                      void refreshConversations();
+                    }}
+                  >
+                    <svg viewBox="0 0 16 16" aria-hidden="true">
+                      <circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                      <path d="M8 5v3.2l2.1 1.2" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+              <ArcStatus
+                status={lastOutcome}
+                onOpenDocId={onSelectDocId}
+                onShowReview={() => onShowQueueTab?.('NEEDS_REVIEW')}
+                onRetry={() => {
+                  const q = lastQuestion || input.trim();
+                  if (q) void sendQuestion(q);
+                }}
+                canRetry={Boolean(lastQuestion || input.trim())}
+              />
+            </div>
+          </div>
+        )}
       </div>
 
+      {noticeBanner && (
+        <div className="ask-inline-notice" role="status" aria-live="polite">
+          <span>{noticeBanner}</span>
+        </div>
+      )}
+
+      {panelView === 'history' ? (
+        <div
+          className="ask-panel-body ask-history-body"
+          onKeyDown={(e) => {
+            if (editingConvId) return;
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+              e.preventDefault();
+              setFocusedConvIdx((prev) => nextConversationNavIndex(prev, e.key, flatFilteredConvs.length));
+            } else if (e.key === 'Enter' && focusedConvIdx >= 0 && flatFilteredConvs[focusedConvIdx]) {
+              e.preventDefault();
+              void handleOpenConversation(flatFilteredConvs[focusedConvIdx].id);
+            } else if (e.key === 'F2' && focusedConvIdx >= 0 && flatFilteredConvs[focusedConvIdx]) {
+              e.preventDefault();
+              const target = flatFilteredConvs[focusedConvIdx];
+              setEditingConvId(target.id);
+              setEditingTitle(target.title);
+            } else if (e.key === 'Delete' && focusedConvIdx >= 0 && flatFilteredConvs[focusedConvIdx]) {
+              e.preventDefault();
+              void handleDeleteConversation(flatFilteredConvs[focusedConvIdx]);
+            }
+          }}
+        >
+          <div className="ask-history-search-wrap">
+            <input
+              type="search"
+              className="ask-history-search"
+              placeholder="Search chats..."
+              value={historySearch}
+              onChange={(e) => setHistorySearch(e.target.value)}
+              aria-label="Search chats"
+            />
+          </div>
+
+          {historyLoading && conversations.length === 0 ? (
+            <div className="ask-history-skeleton" aria-busy="true">
+              <div className="skel-line" />
+              <div className="skel-line" />
+              <div className="skel-line" />
+            </div>
+          ) : historyError ? (
+            <div className="chat-empty chat-system-card">
+              <p className="chat-empty-desc">{historyError}</p>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => void refreshConversations()}>
+                Retry
+              </button>
+            </div>
+          ) : flatFilteredConvs.length === 0 ? (
+            <div className="chat-empty chat-system-card">
+              <p className="chat-empty-desc">
+                {historySearch.trim()
+                  ? `No chats match "${historySearch.trim()}".`
+                  : 'No saved chats yet. Ask Arc a question to start one.'}
+              </p>
+            </div>
+          ) : (
+            <div className="ask-history-groups" role="listbox" aria-label="Saved chats">
+              {(['Today', 'Yesterday', 'Earlier'] as const).map((groupLabel) => {
+                const items = groupedConvs[groupLabel];
+                if (items.length === 0) return null;
+                return (
+                  <div key={groupLabel} className="ask-history-group">
+                    <div className="ask-history-group-label">{groupLabel}</div>
+                    {items.map((c) => {
+                      const flatIdx = flatFilteredConvs.findIndex((x) => x.id === c.id);
+                      const isCurrent = c.id === activeConvId;
+                      const isFocused = flatIdx === focusedConvIdx;
+                      return (
+                        <div
+                          key={c.id}
+                          role="option"
+                          aria-selected={isCurrent}
+                          tabIndex={0}
+                          className={`ask-history-item${isCurrent ? ' is-active' : ''}${isFocused ? ' is-focused' : ''}`}
+                          onClick={() => {
+                            if (editingConvId !== c.id) void handleOpenConversation(c.id);
+                          }}
+                          onDoubleClick={() => {
+                            setEditingConvId(c.id);
+                            setEditingTitle(c.title);
+                          }}
+                          onFocus={() => setFocusedConvIdx(flatIdx)}
+                        >
+                          <div className="ask-history-item-main">
+                            {editingConvId === c.id ? (
+                              <input
+                                type="text"
+                                className="ask-history-rename-input"
+                                value={editingTitle}
+                                autoFocus
+                                onChange={(e) => setEditingTitle(e.target.value)}
+                                onClick={(e) => e.stopPropagation()}
+                                onBlur={() => void handleCommitRename(c.id)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    void handleCommitRename(c.id);
+                                  } else if (e.key === 'Escape') {
+                                    e.preventDefault();
+                                    setEditingConvId(null);
+                                  }
+                                }}
+                              />
+                            ) : (
+                              <div className="ask-history-item-title">{c.title}</div>
+                            )}
+                            {c.preview && <div className="ask-history-item-preview">{c.preview}</div>}
+                          </div>
+                          <div className="ask-history-item-actions" onClick={(e) => e.stopPropagation()}>
+                            <span className="ask-history-item-count">{c.message_count}</span>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              aria-label={`Delete ${c.title}`}
+                              title="Delete chat (Delete)"
+                              onClick={() => void handleDeleteConversation(c)}
+                            >
+                              <svg viewBox="0 0 16 16" aria-hidden="true">
+                                <path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
+                              </svg>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {undoDelete && (
+            <div className="ask-undo-bar" role="status" aria-live="polite">
+              <span>Deleted "{undoDelete.title}"</span>
+              <button type="button" className="link" onClick={() => void handleUndoDelete()}>
+                Undo
+              </button>
+            </div>
+          )}
+          <div className="ask-history-footer">Chats are kept for 7 days of inactivity.</div>
+        </div>
+      ) : (
       <div className="ask-panel-body" ref={scrollRef}>
         {messages.length === 0 ? (
           workspaceState === 'empty_workspace' ? (
@@ -684,7 +1108,9 @@ export const AskPanel: React.FC<AskPanelProps> = ({
           </div>
         )}
       </div>
+      )}
 
+      {panelView === 'chat' && (
       <form
         className="ask-panel-foot"
         onSubmit={(e) => {
@@ -699,13 +1125,31 @@ export const AskPanel: React.FC<AskPanelProps> = ({
             className="chat-input chat-textarea"
             placeholder={isEmptyWorkspace ? 'Import an invoice to start asking' : 'Ask Arc about your invoices'}
             value={input}
-            onChange={(e) => setInput(e.target.value)}
+            onChange={(e) => {
+              setInput(e.target.value);
+              if (e.target.value !== '') setRecallIdx(-1);
+            }}
             onFocus={() => setIsFocused(true)}
             onBlur={() => setIsFocused(false)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 void sendQuestion(input);
+              } else if (e.key === 'ArrowUp' && (!input || recallIdx >= 0) && recentQuestions.length > 0) {
+                e.preventDefault();
+                const nextIdx = recallIdx < 0 ? recentQuestions.length - 1 : Math.max(0, recallIdx - 1);
+                setRecallIdx(nextIdx);
+                setInput(recentQuestions[nextIdx]);
+              } else if (e.key === 'ArrowDown' && recallIdx >= 0) {
+                e.preventDefault();
+                if (recallIdx >= recentQuestions.length - 1) {
+                  setRecallIdx(-1);
+                  setInput('');
+                } else {
+                  const nextIdx = recallIdx + 1;
+                  setRecallIdx(nextIdx);
+                  setInput(recentQuestions[nextIdx]);
+                }
               }
             }}
             disabled={isLoading || isEmptyWorkspace}
@@ -725,10 +1169,11 @@ export const AskPanel: React.FC<AskPanelProps> = ({
             type="button"
             className="btn btn-ghost btn-sm"
             onClick={() => {
-              requestIdRef.current++;
-              abortRef.current?.abort();
+              const cid = currentKey;
+              reqIdByConvRef.current[cid] = (reqIdByConvRef.current[cid] || 0) + 1;
+              abortByConvRef.current[cid]?.abort();
               cancelRequest();
-              setIsLoading(false);
+              setPendingByConv((prev) => ({ ...prev, [cid]: false }));
             }}
           >
             Stop
@@ -743,6 +1188,7 @@ export const AskPanel: React.FC<AskPanelProps> = ({
           </button>
         )}
       </form>
+      )}
     </div>
   );
 };
